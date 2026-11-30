@@ -1,0 +1,276 @@
+using Microsoft.AspNetCore.Mvc;
+using TMP.API.GenericResponse;
+using TMP.DAL.Models;
+using TMP.Service;
+
+namespace TMP.API.Controllers
+{
+    [Route("api/[controller]")]
+    [ApiController]
+    public class CourseController : ControllerBase
+    {
+        private readonly ICoursesServices _coursesServices;
+
+        public CourseController(ICoursesServices coursesServices)
+        {
+            _coursesServices = coursesServices;
+        }
+
+        [HttpGet]
+        public ActionResult<Response<List<Course>>> GetCourses(
+            [FromQuery] Course.LevelEnum? level,
+            [FromQuery] Course.CategoryEnum? category,
+            [FromQuery] string? search)
+        {
+            var courses = _coursesServices.GetCourses(level, category);
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var term = search.Trim().ToLowerInvariant();
+                courses = courses
+                    .Where(c =>
+                        (!string.IsNullOrEmpty(c.Title) && c.Title.ToLowerInvariant().Contains(term)) ||
+                        (!string.IsNullOrEmpty(c.Description) && c.Description.ToLowerInvariant().Contains(term)))
+                    .ToList();
+            }
+
+            return Ok(new Response<List<Course>>
+            {
+                IsSuccess = true,
+                Message = "Courses retrieved successfully.",
+                Data = courses
+            });
+        }
+
+        [HttpGet("{id:int}")]
+        public ActionResult<Response<Course>> GetCourseById(int id)
+        {
+            var course = _coursesServices.GetCourseById(id);
+            if (course == null)
+            {
+                return NotFound(new Response<Course>
+                {
+                    IsSuccess = false,
+                    Message = $"Course with ID {id} not found.",
+                    Data = null
+                });
+            }
+
+            return Ok(new Response<Course>
+            {
+                IsSuccess = true,
+                Message = "Course retrieved successfully.",
+                Data = course
+            });
+        }
+
+        [HttpPost]
+        public ActionResult<Response<Course>> AddCourse([FromBody] Course course)
+        {
+            if (course == null || !ModelState.IsValid)
+            {
+                return BadRequest(new Response<Course>
+                {
+                    IsSuccess = false,
+                    Message = "Invalid course details.",
+                    Data = null
+                });
+            }
+
+            var created = _coursesServices.AddCourse(course);
+            if (!created)
+            {
+                return BadRequest(new Response<Course>
+                {
+                    IsSuccess = false,
+                    Message = "Failed to create course.",
+                    Data = null
+                });
+            }
+
+            return CreatedAtAction(nameof(GetCourseById), new { id = course.Id }, new Response<Course>
+            {
+                IsSuccess = true,
+                Message = "Course created successfully.",
+                Data = course
+            });
+        }
+    }
+}
+
+=======
+
+using Microsoft.AspNetCore.Mvc;
+using TMP.API.GenericResponse;
+using TMP.DAL.Models;
+using TMP.Service;
+
+namespace TMP.API.Controllers
+{
+    [Route("api/[controller]")]
+    [ApiController]
+    public class LearnersController : ControllerBase
+    {
+        private readonly ILearnersServices _learnersServices;
+
+        public LearnersController(ILearnersServices learnersServices)
+        {
+            _learnersServices = learnersServices;
+        }
+
+        [HttpGet("{id:int}")]
+        public ActionResult<Response<Learner>> GetLearnerById(int id)
+        {
+            var learner = _learnersServices.GetLearnerById(id);
+            if (learner == null)
+            {
+                return NotFound(new Response<Learner>
+                {
+                    IsSuccess = false,
+                    Message = $"Learner with ID {id} not found.",
+                    Data = null
+                });
+            }
+
+            return Ok(new Response<Learner>
+            {
+                IsSuccess = true,
+                Message = "Learner retrieved successfully.",
+                Data = learner
+            });
+        }
+
+        [HttpPost]
+        public ActionResult<Response<Learner>> AddLearner([FromBody] Learner learner)
+        {
+            if (learner == null || !ModelState.IsValid)
+            {
+                return BadRequest(new Response<Learner>
+                {
+                    IsSuccess = false,
+                    Message = "Invalid learner details.",
+                    Data = null
+                });
+            }
+
+            var saved = _learnersServices.AddLearner(learner);
+            if (!saved)
+            {
+                return BadRequest(new Response<Learner>
+                {
+                    IsSuccess = false,
+                    Message = "Failed to save learner.",
+                    Data = null
+                });
+            }
+
+            return CreatedAtAction(nameof(GetLearnerById), new { id = learner.Id }, new Response<Learner>
+            {
+                IsSuccess = true,
+                Message = "Learner saved successfully.",
+                Data = learner
+            });
+        }
+    }
+}
+
+
+=======
+
+
+using Microsoft.AspNetCore.Mvc;
+using TMP.API.GenericResponse;
+using TMP.DAL.Models;
+using TMP.Service;
+
+namespace TMP.API.Controllers
+{
+    [Route("api/[controller]")]
+    [ApiController]
+    public class EnrollmentsController : ControllerBase
+    {
+        private readonly IEnrollmentsServices _enrollmentsServices;
+
+        public EnrollmentsController(IEnrollmentsServices enrollmentsServices)
+        {
+            _enrollmentsServices = enrollmentsServices;
+        }
+
+        [HttpPost]
+        public ActionResult<Response<Enrollment>> AddEnrollment([FromBody] Enrollment enrollment)
+        {
+            if (enrollment == null || !ModelState.IsValid)
+            {
+                return BadRequest(new Response<Enrollment>
+                {
+                    IsSuccess = false,
+                    Message = "Invalid enrollment details.",
+                    Data = null
+                });
+            }
+
+            var created = _enrollmentsServices.AddEnrollment(enrollment);
+            if (!created)
+            {
+                return BadRequest(new Response<Enrollment>
+                {
+                    IsSuccess = false,
+                    Message = "Failed to create enrollment (check course/learner IDs or duplicate enrollment).",
+                    Data = null
+                });
+            }
+
+            return Ok(new Response<Enrollment>
+            {
+                IsSuccess = true,
+                Message = "Enrollment created successfully.",
+                Data = enrollment
+            });
+        }
+
+        [HttpGet("learner/{learnerId:int}")]
+        public ActionResult<Response<List<Enrollment>>> GetByLearnerId(int learnerId)
+        {
+            var enrollments = _enrollmentsServices.GetEnrollmentsByLearnerId(learnerId);
+            if (enrollments == null)
+            {
+                return BadRequest(new Response<List<Enrollment>>
+                {
+                    IsSuccess = false,
+                    Message = "Invalid learner ID.",
+                    Data = null
+                });
+            }
+
+            return Ok(new Response<List<Enrollment>>
+            {
+                IsSuccess = true,
+                Message = "Enrollments retrieved successfully.",
+                Data = enrollments
+            });
+        }
+
+        [HttpGet("course/{courseId:int}")]
+        public ActionResult<Response<List<Enrollment>>> GetByCourseId(int courseId)
+        {
+            var enrollments = _enrollmentsServices.GetEnrollmentsByCourseId(courseId);
+            if (enrollments == null)
+            {
+                return BadRequest(new Response<List<Enrollment>>
+                {
+                    IsSuccess = false,
+                    Message = "Invalid course ID.",
+                    Data = null
+                });
+            }
+
+            return Ok(new Response<List<Enrollment>>
+            {
+                IsSuccess = true,
+                Message = "Enrollments retrieved successfully.",
+                Data = enrollments
+            });
+        }
+    }
+}
+
