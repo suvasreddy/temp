@@ -1,46 +1,135 @@
-[
-  {
-    "id": 0,
-    "title": "React Fundamentals",
-    "description": "Learn the basics of React, including components, state, and hooks",
-    "category": "Frontend",
-    "durationHours": 12,
-    "level": "Beginner",
-    "startDate": "2026-12-05T09:00:00.000Z",
-    "endDate": "2026-12-20T17:00:00.000Z",
-    "enrollments": []
-  },
-  {
-    "id": 0,
-    "title": "ASP.NET Core Web API",
-    "description": "Build RESTful APIs with ASP.NET Core, Entity Framework Core, and SQL Server",
-    "category": "Backend",
-    "durationHours": 20,
-    "level": "Intermediate",
-    "startDate": "2026-12-10T09:00:00.000Z",
-    "endDate": "2026-12-30T17:00:00.000Z",
-    "enrollments": []
-  },
-  {
-    "id": 0,
-    "title": "Azure Cloud Fundamentals",
-    "description": "Deploy, scale, and monitor web applications and databases on Microsoft Azure",
-    "category": "Cloud",
-    "durationHours": 16,
-    "level": "Intermediate",
-    "startDate": "2027-01-05T09:00:00.000Z",
-    "endDate": "2027-01-25T17:00:00.000Z",
-    "enrollments": []
-  },
-  {
-    "id": 0,
-    "title": "Microservices Architecture",
-    "description": "Design distributed services, API gateways, and resilient messaging patterns",
-    "category": "Backend",
-    "durationHours": 24,
-    "level": "Advanced",
-    "startDate": "2027-01-12T09:00:00.000Z",
-    "endDate": "2027-02-05T17:00:00.000Z",
-    "enrollments": []
+import { useEffect, useState } from "react";
+import { useNavigate, useParams } from "react-router-dom";
+import { getEnrollmentsByLearnerId } from "../services/api";
+
+function formatDate(dateString) {
+  if (!dateString) return "-";
+  const date = new Date(dateString);
+  if (Number.isNaN(date.getTime())) return dateString;
+  return date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "2-digit",
+    year: "numeric",
+  });
+}
+
+export default function MyEnrollmentsPage() {
+  const { id } = useParams();
+  const navigate = useNavigate();
+
+  const [learnerIdInput, setLearnerIdInput] = useState(id || "1");
+  const [enrollments, setEnrollments] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const activeId = id || "1";
+    setLearnerIdInput(activeId);
+    localStorage.setItem("tmp_last_learner_id", activeId);
+
+    let active = true;
+    setLoading(true);
+    setError("");
+
+    getEnrollmentsByLearnerId(activeId)
+      .then((data) => {
+        if (active) setEnrollments(Array.isArray(data) ? data : []);
+      })
+      .catch((err) => {
+        if (active) {
+          setError(
+            err.response?.data?.message || err.message || "Failed to load enrollments."
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [id]);
+
+  function handleLookupSubmit(e) {
+    e.preventDefault();
+    const cleaned = learnerIdInput.trim();
+    if (!cleaned) return;
+    navigate(`/learners/${cleaned}/enrollments`);
   }
-]
+
+  return (
+    <main className="page-container">
+      <div className="page-header-row">
+        <h1 className="page-title">My Enrollments</h1>
+
+        <form onSubmit={handleLookupSubmit} className="id-lookup-form">
+          <label htmlFor="learnerIdLookup">Learner ID:</label>
+          <input
+            id="learnerIdLookup"
+            type="number"
+            min="1"
+            value={learnerIdInput}
+            onChange={(e) => setLearnerIdInput(e.target.value)}
+            className="small-input"
+          />
+          <button type="submit" className="btn-secondary">
+            Load
+          </button>
+        </form>
+      </div>
+
+      {loading && <p className="status-text">Loading enrollments...</p>}
+      {error && <div className="alert error">{error}</div>}
+
+      {!loading && !error && (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Course Title</th>
+                <th>Status</th>
+                <th>Enrolled On</th>
+              </tr>
+            </thead>
+            <tbody>
+              {enrollments.length === 0 ? (
+                <tr>
+                  <td colSpan="3" className="empty-cell">
+                    No enrollments found for Learner #{id || "1"}.
+                  </td>
+                </tr>
+              ) : (
+                enrollments.map((item) => {
+                  const statusValue = item.status || "Active";
+                  const statusClass =
+                    String(statusValue).toLowerCase().includes("progress")
+                      ? "status-badge progress"
+                      : "status-badge active";
+                  const enrolledDateValue =
+                    item.enrolledOn ??
+                    item.EnrolledOn ??
+                    item.enrolledAt ??
+                    item.createdAt ??
+                    item.enrollmentDate;
+
+                  return (
+                    <tr key={item.id}>
+                      <td className="strong-cell">
+                        {item.course?.title || `Course #${item.courseId}`}
+                      </td>
+                      <td>
+                        <span className={statusClass}>{statusValue}</span>
+                      </td>
+                      <td>{formatDate(enrolledDateValue)}</td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </main>
+  );
+}
