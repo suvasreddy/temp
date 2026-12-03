@@ -1,33 +1,13 @@
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│ [1] System prompt       — session-level instructions & role framing     │
-├─────────────────────────────────────────────────────────────────────────┤
-│ [2] CLAUDE.md           — project & directory rules loaded at startup   │
-├─────────────────────────────────────────────────────────────────────────┤
-│ [3] Memory              — persistent scratchpad / notes on demand       │
-├─────────────────────────────────────────────────────────────────────────┤
-│ [4] Conversation history <-- THIS PROJECT (runs/<id>/context.md)       │
-│     • # Case Facts                      (top boundary)                │
-│     • # Resolved: Refund inquiry        (middle summary)                │
-│     • # Resolved: Subscription cancel.  (middle summary)                │
-│     • # Active issue: Payment update    (bottom verbatim)               │
-├─────────────────────────────────────────────────────────────────────────┤
-│ [5] Current turn        — latest user message & immediate tool context  │
-└─────────────────────────────────────────────────────────────────────────┘
+## Before / after token budget
 
-## 2. `## Why this layout?` (replace lines 25–33)
+Token-counting methodology: `Anthropic messages.count_tokens endpoint (model-authoritative)`.
 
-```markdown
-Placing the structured case-facts **scratchpad** at the top boundary and the live active segment at the bottom boundary counteracts the **lost-in-the-middle** attention degradation common in long contexts, keeping high-salience identifiers and live dialogue at the edges while parking settled history in the middle. This structure reflects the **resolved-vs-active fidelity tradeoff**: closed issues have stabilized outcomes and identifiers that compress safely, whereas the active payment-method thread is kept byte-exact verbatim because every turn can affect the ongoing resolution. Unlike a **pass-complete-history baseline** that retains full raw dialogue everywhere for conversational coherence, this project departs from full history *only* for resolved segments where coherence is no longer load-bearing[cite: 9]. The top-level case-facts scratchpad preserves key structured facts so downstream turns never rely on middle-zone summaries alone
-
-Token-counting methodology: `<paste token_counter_methodology string from runs/<run_id>/budget.json>`[cite: 9].
-
-| Metric / Section | Tokens |
+| Section | Tokens |
 |---|---:|
-| `case_facts` | `<per_section_tokens.case_facts>` |
-| `resolved_refund` | `<per_section_tokens.resolved_refund>` |
-| `resolved_subscription` | `<per_section_tokens.resolved_subscription>` |
-| `active` | `<per_section_tokens.active>` |
-| **Assembled total** | **`<assembled_tokens>`** |
-| **Baseline transcript** | **`<baseline_tokens>`** |
-| **Reduction (%)** | **`<reduction_pct>%`** |
+| `case_facts` | 204 |
+| `resolved_refund` | 388 |
+| `resolved_subscription` | 480 |
+| `active` | 15789 |
+| **Assembled total** | **16843** |
+| **Baseline transcript** | **38708** |
+| **Reduction (%)** | **56.49%** |
