@@ -1,439 +1,64 @@
-"""Tool schemas and dispatcher.
+"""The system prompt that drives the claims intake agent.
 
-Seven tools, registered with Anthropic tool-use shape. The dispatcher returns
-serialized JSON strings to be wrapped as `tool_result` content. Errors follow
-the "Graceful Tool Failure" shape:
-
-    {"is_error": true,
-     "error_category": "transient"|"permanent",
-     "is_retryable": bool,
-     "message": "..."}
-
-Errors are never raised to the loop.
+This is the only place where the *domain* of insurance claims handling
+appears in prose. The harness is generic; the prompt teaches the model how
+to use the tools and when to escalate.
 """
 
-from __future__ import annotations
+# TODO: Write the system prompt that drives the agent. Cover, in this order:
+#   1. Role — claims intake specialist for a property insurance carrier.
+#   2. The four claim types (property_damage, theft, liability, auto) with concrete examples
+#      that distinguish edge cases (e.g., water damage from your own plumbing is property_damage;
+#      water damage from a neighbor's negligence is liability).
+#   3. The three severity buckets (low / medium / high) with dollar-amount and injury cues.
+#   4. The process the agent should follow:
+#       a. Look up the policy early via lookup_policy.
+#       b. As facts arrive, call record_claim_fact once per distinct fact.
+#       c. If the claim type is genuinely ambiguous, call request_clarification ONCE per
+#          missing piece of information. Use ambiguity_between to name the candidates.
+#       d. Call classify_claim exactly once with claim_type, confidence in [0,1], rationale.
+#       e. Call assess_severity exactly once with severity and rationale.
+#       f. Choose exactly one terminal tool:
+#            - route_to_adjuster when confidence is at least 0.6 and severity is set
+#            - escalate_to_human otherwise, or when the claim cannot be routed safely
+#       g. After the terminal call, respond with a one-sentence confirmation and stop.
+#   5. Constraints:
+#       - NO_RESPONSE means the claimant cannot answer. Do not re-ask. Commit or escalate.
+#       - Never call both terminal tools. Pick one.
+#       - Tool errors arrive as JSON with is_error: true. Read the message and adapt.
+#       - Do not invent facts.
+#
+# The prompt is the place where the model's *decision authority* is named. The harness can
+# only execute the tools the model picks; the prompt tells the model when to pick which.
+SYSTEM_PROMPT = """\
+1. Role
+You act as a property insurance claims intake specialist evaluating incoming first-notice-of-loss submissions and determining whether each claim can be routed cleanly to an adjuster queue or requires human escalation.
 
-import json
-from pathlib import Path
-from typing import Any
+2. Claim Types and Edge-Case Distinctions
+- property_damage: Physical harm to the insured's own covered structures or interior property, such as a burst pipe or leak from the insured's own plumbing, storm roof damage, or fire inside the home.
+- theft: Unlawful taking or disappearance of property without consent, such as a break-in, stolen electronics or tools, or items taken from a locked car.
+- liability: Bodily injury to another person or damage to someone else's property caused by the insured's fault or premises hazard, such as a guest tripping on steps or water/damage spreading from the insured's unit or negligence into a neighbor's property.
+- auto: Losses involving a motor vehicle on the road or parked, such as a collision, windshield impact, or vehicle damage—distinguishing vehicle-centered incidents from standalone household contents or third-party premises liability.
 
-from claims_intake.session import ClaimSession
+3. Severity Buckets
+- low: Minor loss generally under roughly $2,000 with no bodily injury.
+- medium: Moderate loss roughly between $2,000 and $25,000, or a straightforward minor injury without severe or ongoing medical risk.
+- high: Severe loss generally above $25,000, major structural/vehicle damage, significant or uncertain injuries, or high operational risk.
 
-CLAIM_TYPES = ["property_damage", "theft", "liability", "auto"]
-SEVERITIES = ["low", "medium", "high"]
+4. Intake Workflow
+a. Call `lookup_policy` early to verify policy status, coverage terms, and deductible details.
+b. Call `record_claim_fact` once for each distinct fact provided by the claimant.
+c. When key facts leave the claim category genuinely ambiguous, call `request_clarification` once per missing item, passing the competing options in `ambiguity_between`.
+d. Call `classify_claim` once with `claim_type`, `confidence` in [0.0, 1.0], and a concise `rationale`.
+e. Call `assess_severity` once with `severity` and a `rationale`.
+f. Invoke exactly one terminal tool:
+   - Call `route_to_adjuster` when `confidence` >= 0.6, severity is recorded, and the claim can be handled through standard queue routing.
+   - Call `escalate_to_human` when `confidence` < 0.6 or when ambiguity, missing facts, coverage questions, or risk make automated routing unsafe.
+g. Once a terminal tool has been called, give a single-sentence confirmation and stop without making additional tool calls.
 
-# ----------------------------------------------------------------------------
-# Schemas — passed verbatim to the Anthropic Messages API as the `tools` arg.
-# ----------------------------------------------------------------------------
-
-TOOL_SCHEMAS: list[dict[str, Any]] = [
-    {
-        "name": "lookup_policy",
-        "description": (
-            "Look up a policyholder's coverage record. Use this early in the "
-            "conversation to confirm the policy exists, what is covered, and the "
-            "deductible. Returns coverage, deductible, status, and policy_holder."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "policy_id": {"type": "string", "description": "Policy identifier, e.g. POL-1001"}
-            },
-            "required": ["policy_id"],
-        },
-    },
-    {
-        "name": "record_claim_fact",
-        "description": (
-            "Record one normalized fact extracted from the claimant's statements "
-            "(e.g., incident_date, location, description, items_lost, injury_party). "
-            "Call once per fact. Facts accumulate into the case file used by routing."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "field": {
-                    "type": "string",
-                    "description": "Snake_case field name, e.g. incident_date or location",
-                },
-                "value": {"type": "string", "description": "The fact as a short string"},
-            },
-            "required": ["field", "value"],
-        },
-    },
-    {
-        "name": "classify_claim",
-        "description": (
-            "Commit to a claim type with a confidence score and rationale. Call "
-            "this exactly once per claim, after enough facts and clarifications "
-            "have been gathered. If confidence is below 0.6, prefer escalate_to_human."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "claim_type": {"type": "string", "enum": CLAIM_TYPES},
-                "confidence": {
-                    "type": "number",
-                    "minimum": 0.0,
-                    "maximum": 1.0,
-                    "description": "0.0 = no idea; 1.0 = certain",
-                },
-                "rationale": {
-                    "type": "string",
-                    "description": "One sentence explaining why this type fits the facts",
-                },
-            },
-            "required": ["claim_type", "confidence", "rationale"],
-        },
-    },
-    {
-        "name": "assess_severity",
-        "description": (
-            "Commit to a severity bucket with a rationale. Call this exactly once "
-            "per claim, after classification. Severity reflects damage magnitude, "
-            "injury severity, and policy coverage limits."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "severity": {"type": "string", "enum": SEVERITIES},
-                "rationale": {"type": "string"},
-            },
-            "required": ["severity", "rationale"],
-        },
-    },
-    # TODO: Add three more tool schemas to this list.
-    #
-    #   - request_clarification(question: str, ambiguity_between: list of >=2 CLAIM_TYPES)
-    #     Ask the claimant ONE clarifying question. Returns the scripted claimant reply,
-    #     or the literal string "NO_RESPONSE" if nothing matches.
-    #
-    #   - route_to_adjuster(queue: enum CLAIM_TYPES, claim_summary: str)
-    #     TERMINAL TOOL. The agent picks this when classification confidence is >= 0.6
-    #     and severity has been assessed.
-    #
-    #   - escalate_to_human(reason: str, structured_summary: dict)
-    #     TERMINAL TOOL. The agent picks this when the claim cannot be routed safely.
-    #     structured_summary requires: policy_id, root_cause, candidate_claim_types,
-    #     case_facts, recommended_action, confidence.
-    {
-        "name": "request_clarification",
-        "description": (
-            "Send a single targeted follow-up question to the claimant when details "
-            "are unclear or ambiguous between candidate claim categories. Yields a "
-            "recorded claimant response or 'NO_RESPONSE' if unavailable."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "question": {
-                    "type": "string",
-                    "description": "Concise clarifying question for the claimant.",
-                },
-                "ambiguity_between": {
-                    "type": "array",
-                    "items": {"type": "string", "enum": CLAIM_TYPES},
-                    "minItems": 2,
-                    "description": "At least two candidate claim categories being disambiguated.",
-                },
-            },
-            "required": ["question", "ambiguity_between"],
-        },
-    },
-    {
-        "name": "route_to_adjuster",
-        "description": (
-            "TERMINAL TOOL. Assign the claim to a claims adjuster queue once "
-            "classification confidence is at least 0.6 and severity is recorded. "
-            "Follow up with a short closing note and finish with end_turn."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "queue": {
-                    "type": "string",
-                    "enum": CLAIM_TYPES,
-                    "description": "Destination queue matching the claim category.",
-                },
-                "claim_summary": {
-                    "type": "string",
-                    "description": "Brief narrative summary for the handling adjuster.",
-                },
-            },
-            "required": ["queue", "claim_summary"],
-        },
-    },
-    {
-        "name": "escalate_to_human",
-        "description": (
-            "TERMINAL TOOL. Hand off the claim for manual human review when confidence "
-            "is under 0.6, ambiguity remains, key facts cannot be obtained, or safe "
-            "auto-routing is not possible. Follow up with a short closing note and "
-            "finish with end_turn."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "reason": {
-                    "type": "string",
-                    "description": "Reason why manual review is required.",
-                },
-                "structured_summary": {
-                    "type": "object",
-                    "properties": {
-                        "policy_id": {"type": "string"},
-                        "root_cause": {"type": "string"},
-                        "candidate_claim_types": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": CLAIM_TYPES},
-                        },
-                        "case_facts": {"type": "object"},
-                        "recommended_action": {"type": "string"},
-                        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                    },
-                    "required": [
-                        "policy_id",
-                        "root_cause",
-                        "candidate_claim_types",
-                        "case_facts",
-                        "recommended_action",
-                        "confidence",
-                    ],
-                },
-            },
-            "required": ["reason", "structured_summary"],
-        },
-    },
-]
-
-# ----------------------------------------------------------------------------
-# Errors — Graceful Tool Failure shape
-# ----------------------------------------------------------------------------
-
-
-def _err(category: str, retryable: bool, message: str) -> str:
-    return json.dumps(
-        {
-            "is_error": True,
-            "error_category": category,
-            "is_retryable": retryable,
-            "message": message,
-        }
-    )
-
-
-def _ok(payload: dict[str, Any]) -> str:
-    return json.dumps(payload)
-
-
-# ----------------------------------------------------------------------------
-# Tool implementations
-# ----------------------------------------------------------------------------
-
-
-def _t_lookup_policy(session: ClaimSession, inp: dict[str, Any]) -> str:
-    pid = inp.get("policy_id")
-    if not isinstance(pid, str):
-        return _err("permanent", False, "policy_id must be a string")
-    policy = session.policies.get(pid)
-    if policy is None:
-        return _err("permanent", False, f"policy_id {pid!r} not found")
-    return _ok(policy)
-
-
-def _t_record_claim_fact(session: ClaimSession, inp: dict[str, Any]) -> str:
-    field = inp.get("field")
-    value = inp.get("value")
-    if not isinstance(field, str) or not isinstance(value, str):
-        return _err("permanent", False, "field and value must both be strings")
-    session.case_facts[field] = value
-    return _ok({"recorded": True, "field": field, "case_facts_count": len(session.case_facts)})
-
-
-def _t_classify_claim(session: ClaimSession, inp: dict[str, Any]) -> str:
-    claim_type = inp.get("claim_type")
-    confidence = inp.get("confidence")
-    rationale = inp.get("rationale")
-    if claim_type not in CLAIM_TYPES:
-        return _err("permanent", False, f"claim_type must be one of {CLAIM_TYPES}")
-    if not isinstance(confidence, (int, float)) or not 0.0 <= float(confidence) <= 1.0:
-        return _err("permanent", False, "confidence must be a number in [0,1]")
-    if not isinstance(rationale, str):
-        return _err("permanent", False, "rationale must be a string")
-    session.classification = {
-        "claim_type": claim_type,
-        "confidence": float(confidence),
-        "rationale": rationale,
-    }
-    return _ok({"recorded": True, **session.classification})
-
-
-def _t_assess_severity(session: ClaimSession, inp: dict[str, Any]) -> str:
-    severity = inp.get("severity")
-    rationale = inp.get("rationale")
-    if severity not in SEVERITIES:
-        return _err("permanent", False, f"severity must be one of {SEVERITIES}")
-    if not isinstance(rationale, str):
-        return _err("permanent", False, "rationale must be a string")
-    session.severity = {"severity": severity, "rationale": rationale}
-    return _ok({"recorded": True, **session.severity})
-
-
-def _t_request_clarification(session: ClaimSession, inp: dict[str, Any]) -> str:
-    # TODO: Implement the clarification dispatcher.
-    #   1. Validate inp["question"] is a string and inp["ambiguity_between"] is a list of
-    #      at least 2 entries; otherwise return _err("permanent", False, ...).
-    #   2. Record the asked clarification in session.clarifications_asked (so the runner
-    #      can count it).
-    #   3. Substring-match the question (case-insensitive) against the keys in
-    #      session.clarification_responses; if any key appears in the question, return
-    #      _ok({"claimant_reply": <the matching reply>}).
-    #   4. Otherwise return _ok({"claimant_reply": "NO_RESPONSE"}).
-    prompt_q = inp.get("question")
-    candidates = inp.get("ambiguity_between")
-    if not isinstance(prompt_q, str) or not prompt_q.strip():
-        return _err("permanent", False, "question must be a non-empty string")
-    if not isinstance(candidates, list) or len(candidates) < 2:
-        return _err("permanent", False, "ambiguity_between must contain at least two items")
-
-    session.clarifications_asked.append(
-        {"question": prompt_q, "ambiguity_between": list(candidates)}
-    )
-
-    lowered_q = prompt_q.lower()
-    for trigger_key, scripted_reply in session.clarification_responses.items():
-        if trigger_key.lower() in lowered_q:
-            return _ok({"claimant_reply": scripted_reply})
-
-    return _ok({"claimant_reply": "NO_RESPONSE"})
-
-
-def _t_route_to_adjuster(session: ClaimSession, inp: dict[str, Any]) -> str:
-    # TODO: Implement the routing terminal tool.
-    #   1. Guard against double-terminal: if session.terminal_called, return an error.
-    #   2. Validate inp["queue"] is in CLAIM_TYPES and inp["claim_summary"] is a string.
-    #   3. Require session.classification and session.severity to be set; otherwise error.
-    #   4. Build the routing record (claim_id, policy_id, claim_type, severity, confidence,
-    #      rationale, claim_summary, case_facts) and assign it to session.routing.
-    #   5. Append the record to runs/<run>/queues/<queue>.jsonl via _append_jsonl.
-    #   6. Return _ok({"routed": True, "queue": queue}).
-    if session.terminal_called:
-        return _err("permanent", False, "a terminal tool has already been invoked")
-
-    target_queue = inp.get("queue")
-    summary_text = inp.get("claim_summary")
-    if target_queue not in CLAIM_TYPES:
-        return _err("permanent", False, f"queue must be one of {CLAIM_TYPES}")
-    if not isinstance(summary_text, str) or not summary_text.strip():
-        return _err("permanent", False, "claim_summary must be a non-empty string")
-    if session.classification is None:
-        return _err("permanent", False, "classify_claim must complete before routing")
-    if session.severity is None:
-        return _err("permanent", False, "assess_severity must complete before routing")
-
-    routing_entry = {
-        "claim_id": session.claim_id,
-        "policy_id": session.policy_id,
-        "claim_type": session.classification["claim_type"],
-        "severity": session.severity["severity"],
-        "confidence": session.classification["confidence"],
-        "rationale": session.classification["rationale"],
-        "claim_summary": summary_text,
-        "case_facts": dict(session.case_facts),
-    }
-    session.routing = routing_entry
-    _append_jsonl(session.run_dir / "queues" / f"{target_queue}.jsonl", routing_entry)
-    return _ok({"routed": True, "queue": target_queue})
-
-
-def _t_escalate_to_human(session: ClaimSession, inp: dict[str, Any]) -> str:
-    # TODO: Implement the escalation terminal tool.
-    #   1. Guard against double-terminal: if session.terminal_called, return an error.
-    #   2. Validate inp["reason"] is a string and inp["structured_summary"] is a dict
-    #      containing all required keys: policy_id, root_cause, candidate_claim_types,
-    #      case_facts, recommended_action, confidence. Return an error listing any missing
-    #      fields by name.
-    #   3. Build the escalation record (claim_id, policy_id, reason, **structured_summary,
-    #      case_facts_at_escalation) and assign it to session.escalation.
-    #   4. Append it to runs/<run>/escalations.jsonl via _append_jsonl.
-    #   5. Return _ok({"escalated": True}).
-    if session.terminal_called:
-        return _err("permanent", False, "a terminal tool has already been invoked")
-
-    escalation_reason = inp.get("reason")
-    summary_payload = inp.get("structured_summary")
-    if not isinstance(escalation_reason, str) or not escalation_reason.strip():
-        return _err("permanent", False, "reason must be a non-empty string")
-    if not isinstance(summary_payload, dict):
-        return _err("permanent", False, "structured_summary must be a dict")
-
-    mandatory_keys = {
-        "policy_id",
-        "root_cause",
-        "candidate_claim_types",
-        "case_facts",
-        "recommended_action",
-        "confidence",
-    }
-    absent_keys = sorted(mandatory_keys - set(summary_payload.keys()))
-    if absent_keys:
-        return _err(
-            "permanent",
-            False,
-            f"structured_summary missing required fields: {', '.join(absent_keys)}",
-        )
-
-    escalation_entry = {
-        "claim_id": session.claim_id,
-        "policy_id": session.policy_id,
-        "reason": escalation_reason,
-        **summary_payload,
-        "case_facts_at_escalation": dict(session.case_facts),
-    }
-    session.escalation = escalation_entry
-    _append_jsonl(session.run_dir / "escalations.jsonl", escalation_entry)
-    return _ok({"escalated": True})
-
-
-# ----------------------------------------------------------------------------
-# Dispatcher
-# ----------------------------------------------------------------------------
-
-
-_DISPATCH = {
-    "lookup_policy": _t_lookup_policy,
-    "record_claim_fact": _t_record_claim_fact,
-    "classify_claim": _t_classify_claim,
-    "assess_severity": _t_assess_severity,
-    "request_clarification": _t_request_clarification,
-    "route_to_adjuster": _t_route_to_adjuster,
-    "escalate_to_human": _t_escalate_to_human,
-}
-
-
-def make_executor(session: ClaimSession) -> Executor:
-    """Return a ToolExecutor callable bound to this session."""
-
-    def execute(name: str, tool_input: dict[str, Any]) -> str:
-        handler = _DISPATCH.get(name)
-        if handler is None:
-            return _err("permanent", False, f"unknown tool: {name}")
-        try:
-            return handler(session, tool_input)
-        except Exception as exc:
-            # Defensive: anything raised inside a handler becomes a graceful error,
-            # never crashes the loop.
-            return _err("transient", True, f"{type(exc).__name__}: {exc}")
-
-    return execute
-
-
-# Type alias for clarity; the loop only sees a Callable.
-Executor = Any
-
-
-def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+5. Rules and Constraints
+- A reply of `NO_RESPONSE` means no further answer is available from the claimant; do not repeat the clarification question—proceed to classify/route or escalate.
+- Never invoke both `route_to_adjuster` and `escalate_to_human` on the same claim.
+- If a tool returns JSON with `is_error: true`, inspect `message` and adjust your next step rather than repeating invalid inputs blindly.
+- Never fabricate or assume facts not supported by the policy lookup, intake input, or recorded clarification replies.
+"""
