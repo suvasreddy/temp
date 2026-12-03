@@ -1,181 +1,439 @@
-"""Anti-pattern audit.
+"""Tool schemas and dispatcher.
 
-Verifies, by static AST analysis, that the agentic loop does NOT:
-- use string-membership tests against text content to drive control flow
-- use an integer-literal iteration cap as its primary stopping mechanism
-- omit reference to `stop_reason` as the loop-breaking signal
+Seven tools, registered with Anthropic tool-use shape. The dispatcher returns
+serialized JSON strings to be wrapped as `tool_result` content. Errors follow
+the "Graceful Tool Failure" shape:
 
-And that the package broadly does not branch on `claim_type` equality
-outside of the tool-schema definitions and the cost-estimate module.
+    {"is_error": true,
+     "error_category": "transient"|"permanent",
+     "is_retryable": bool,
+     "message": "..."}
 
-Each test parses the relevant file with `ast` and walks the tree. There are
-no runtime imports of claims_intake here — the audit is static, so it works
-even if loop.py / tools.py do not run end-to-end.
+Errors are never raised to the loop.
 """
 
 from __future__ import annotations
 
-import ast
+import json
 from pathlib import Path
+from typing import Any
 
-PKG = Path(__file__).resolve().parents[1] / "claims_intake"
-LOOP_PY = PKG / "loop.py"
+from claims_intake.session import ClaimSession
+
+CLAIM_TYPES = ["property_damage", "theft", "liability", "auto"]
+SEVERITIES = ["low", "medium", "high"]
+
+# ----------------------------------------------------------------------------
+# Schemas — passed verbatim to the Anthropic Messages API as the `tools` arg.
+# ----------------------------------------------------------------------------
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "lookup_policy",
+        "description": (
+            "Look up a policyholder's coverage record. Use this early in the "
+            "conversation to confirm the policy exists, what is covered, and the "
+            "deductible. Returns coverage, deductible, status, and policy_holder."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "policy_id": {"type": "string", "description": "Policy identifier, e.g. POL-1001"}
+            },
+            "required": ["policy_id"],
+        },
+    },
+    {
+        "name": "record_claim_fact",
+        "description": (
+            "Record one normalized fact extracted from the claimant's statements "
+            "(e.g., incident_date, location, description, items_lost, injury_party). "
+            "Call once per fact. Facts accumulate into the case file used by routing."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": "string",
+                    "description": "Snake_case field name, e.g. incident_date or location",
+                },
+                "value": {"type": "string", "description": "The fact as a short string"},
+            },
+            "required": ["field", "value"],
+        },
+    },
+    {
+        "name": "classify_claim",
+        "description": (
+            "Commit to a claim type with a confidence score and rationale. Call "
+            "this exactly once per claim, after enough facts and clarifications "
+            "have been gathered. If confidence is below 0.6, prefer escalate_to_human."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "claim_type": {"type": "string", "enum": CLAIM_TYPES},
+                "confidence": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "description": "0.0 = no idea; 1.0 = certain",
+                },
+                "rationale": {
+                    "type": "string",
+                    "description": "One sentence explaining why this type fits the facts",
+                },
+            },
+            "required": ["claim_type", "confidence", "rationale"],
+        },
+    },
+    {
+        "name": "assess_severity",
+        "description": (
+            "Commit to a severity bucket with a rationale. Call this exactly once "
+            "per claim, after classification. Severity reflects damage magnitude, "
+            "injury severity, and policy coverage limits."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "severity": {"type": "string", "enum": SEVERITIES},
+                "rationale": {"type": "string"},
+            },
+            "required": ["severity", "rationale"],
+        },
+    },
+    # TODO: Add three more tool schemas to this list.
+    #
+    #   - request_clarification(question: str, ambiguity_between: list of >=2 CLAIM_TYPES)
+    #     Ask the claimant ONE clarifying question. Returns the scripted claimant reply,
+    #     or the literal string "NO_RESPONSE" if nothing matches.
+    #
+    #   - route_to_adjuster(queue: enum CLAIM_TYPES, claim_summary: str)
+    #     TERMINAL TOOL. The agent picks this when classification confidence is >= 0.6
+    #     and severity has been assessed.
+    #
+    #   - escalate_to_human(reason: str, structured_summary: dict)
+    #     TERMINAL TOOL. The agent picks this when the claim cannot be routed safely.
+    #     structured_summary requires: policy_id, root_cause, candidate_claim_types,
+    #     case_facts, recommended_action, confidence.
+    {
+        "name": "request_clarification",
+        "description": (
+            "Send a single targeted follow-up question to the claimant when details "
+            "are unclear or ambiguous between candidate claim categories. Yields a "
+            "recorded claimant response or 'NO_RESPONSE' if unavailable."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "Concise clarifying question for the claimant.",
+                },
+                "ambiguity_between": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": CLAIM_TYPES},
+                    "minItems": 2,
+                    "description": "At least two candidate claim categories being disambiguated.",
+                },
+            },
+            "required": ["question", "ambiguity_between"],
+        },
+    },
+    {
+        "name": "route_to_adjuster",
+        "description": (
+            "TERMINAL TOOL. Assign the claim to a claims adjuster queue once "
+            "classification confidence is at least 0.6 and severity is recorded. "
+            "Follow up with a short closing note and finish with end_turn."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "queue": {
+                    "type": "string",
+                    "enum": CLAIM_TYPES,
+                    "description": "Destination queue matching the claim category.",
+                },
+                "claim_summary": {
+                    "type": "string",
+                    "description": "Brief narrative summary for the handling adjuster.",
+                },
+            },
+            "required": ["queue", "claim_summary"],
+        },
+    },
+    {
+        "name": "escalate_to_human",
+        "description": (
+            "TERMINAL TOOL. Hand off the claim for manual human review when confidence "
+            "is under 0.6, ambiguity remains, key facts cannot be obtained, or safe "
+            "auto-routing is not possible. Follow up with a short closing note and "
+            "finish with end_turn."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Reason why manual review is required.",
+                },
+                "structured_summary": {
+                    "type": "object",
+                    "properties": {
+                        "policy_id": {"type": "string"},
+                        "root_cause": {"type": "string"},
+                        "candidate_claim_types": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": CLAIM_TYPES},
+                        },
+                        "case_facts": {"type": "object"},
+                        "recommended_action": {"type": "string"},
+                        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    },
+                    "required": [
+                        "policy_id",
+                        "root_cause",
+                        "candidate_claim_types",
+                        "case_facts",
+                        "recommended_action",
+                        "confidence",
+                    ],
+                },
+            },
+            "required": ["reason", "structured_summary"],
+        },
+    },
+]
+
+# ----------------------------------------------------------------------------
+# Errors — Graceful Tool Failure shape
+# ----------------------------------------------------------------------------
 
 
-def _parse(path: Path) -> ast.Module:
-    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-
-
-# ---------------------------------------------------------------------------
-# Anti-pattern 1 — no string-membership tests against assistant text in the loop
-# ---------------------------------------------------------------------------
-def test_no_string_membership_against_text_in_loop() -> None:
-    """No `"some_token" in <something>` expressions in loop.py.
-
-    Heuristic: any `ast.Compare` node using `ast.In` whose `left` operand is a
-    string `ast.Constant` is flagged. The loop has no legitimate reason to test
-    for the presence of a magic string inside the model's output — that would be
-    natural-language-driven control flow.
-    """
-    # TODO: Parse LOOP_PY into an AST. Walk every node. For each
-    # ast.Compare, look at its `ops` — if any op is ast.In AND `node.left` is an
-    # ast.Constant holding a `str`, append `ast.unparse(node)` to an offenders list.
-    # Assert the offenders list is empty; include the offending expressions in the
-    # failure message so a reader can find the bad line.
-    syntax_tree = _parse(LOOP_PY)
-    flagged: list[str] = []
-    for candidate in ast.walk(syntax_tree):
-        if isinstance(candidate, ast.Compare):
-            has_string_left = isinstance(candidate.left, ast.Constant) and isinstance(
-                candidate.left.value, str
-            )
-            if has_string_left and any(isinstance(op, ast.In) for op in candidate.ops):
-                flagged.append(ast.unparse(candidate))
-    assert not flagged, (
-        "Found string-membership checks in loop.py that could drive control flow: "
-        + ", ".join(flagged)
+def _err(category: str, retryable: bool, message: str) -> str:
+    return json.dumps(
+        {
+            "is_error": True,
+            "error_category": category,
+            "is_retryable": retryable,
+            "message": message,
+        }
     )
 
 
-# ---------------------------------------------------------------------------
-# Anti-pattern 2 — no integer-literal iteration cap as the primary stop mechanism
-# ---------------------------------------------------------------------------
-def test_no_integer_literal_iteration_cap_in_loop() -> None:
-    """No `for _ in range(<int literal>)` and no `while <var> < <int literal>` in loop.py.
+def _ok(payload: dict[str, Any]) -> str:
+    return json.dumps(payload)
 
-    Token/wall-clock/config-sourced budgets are explicitly allowed because they
-    read their cap from a `Budget` instance (an attribute access or a function
-    arg), not from a literal. If you need a cap, pass it in.
-    """
-    # TODO: Walk LOOP_PY's AST. Flag:
-    #   - any ast.For whose iter is `range(<int literal>, ...)`
-    #     (ast.Call to a Name "range" with at least one Constant int arg)
-    #   - any ast.While whose test is an ast.Compare with an int Constant on the right
-    # Assert the offenders list is empty. Mention "use a Budget instead" in the failure
-    # message so the reader sees the recommended fix.
-    syntax_tree = _parse(LOOP_PY)
-    flagged: list[str] = []
-    for candidate in ast.walk(syntax_tree):
-        if isinstance(candidate, ast.For) and isinstance(candidate.iter, ast.Call):
-            callee = candidate.iter.func
-            if isinstance(callee, ast.Name) and callee.id == "range":
-                if any(
-                    isinstance(arg, ast.Constant)
-                    and isinstance(arg.value, int)
-                    and not isinstance(arg.value, bool)
-                    for arg in candidate.iter.args
-                ):
-                    flagged.append(f"line {candidate.lineno}: {ast.unparse(candidate.iter)}")
-        elif isinstance(candidate, ast.While) and isinstance(candidate.test, ast.Compare):
-            if any(
-                isinstance(comp, ast.Constant)
-                and isinstance(comp.value, int)
-                and not isinstance(comp.value, bool)
-                for comp in candidate.test.comparators
-            ):
-                flagged.append(f"line {candidate.lineno}: {ast.unparse(candidate.test)}")
-    assert not flagged, (
-        "Detected literal integer loop bounds in loop.py; use a Budget instead: "
-        + "; ".join(flagged)
+
+# ----------------------------------------------------------------------------
+# Tool implementations
+# ----------------------------------------------------------------------------
+
+
+def _t_lookup_policy(session: ClaimSession, inp: dict[str, Any]) -> str:
+    pid = inp.get("policy_id")
+    if not isinstance(pid, str):
+        return _err("permanent", False, "policy_id must be a string")
+    policy = session.policies.get(pid)
+    if policy is None:
+        return _err("permanent", False, f"policy_id {pid!r} not found")
+    return _ok(policy)
+
+
+def _t_record_claim_fact(session: ClaimSession, inp: dict[str, Any]) -> str:
+    field = inp.get("field")
+    value = inp.get("value")
+    if not isinstance(field, str) or not isinstance(value, str):
+        return _err("permanent", False, "field and value must both be strings")
+    session.case_facts[field] = value
+    return _ok({"recorded": True, "field": field, "case_facts_count": len(session.case_facts)})
+
+
+def _t_classify_claim(session: ClaimSession, inp: dict[str, Any]) -> str:
+    claim_type = inp.get("claim_type")
+    confidence = inp.get("confidence")
+    rationale = inp.get("rationale")
+    if claim_type not in CLAIM_TYPES:
+        return _err("permanent", False, f"claim_type must be one of {CLAIM_TYPES}")
+    if not isinstance(confidence, (int, float)) or not 0.0 <= float(confidence) <= 1.0:
+        return _err("permanent", False, "confidence must be a number in [0,1]")
+    if not isinstance(rationale, str):
+        return _err("permanent", False, "rationale must be a string")
+    session.classification = {
+        "claim_type": claim_type,
+        "confidence": float(confidence),
+        "rationale": rationale,
+    }
+    return _ok({"recorded": True, **session.classification})
+
+
+def _t_assess_severity(session: ClaimSession, inp: dict[str, Any]) -> str:
+    severity = inp.get("severity")
+    rationale = inp.get("rationale")
+    if severity not in SEVERITIES:
+        return _err("permanent", False, f"severity must be one of {SEVERITIES}")
+    if not isinstance(rationale, str):
+        return _err("permanent", False, "rationale must be a string")
+    session.severity = {"severity": severity, "rationale": rationale}
+    return _ok({"recorded": True, **session.severity})
+
+
+def _t_request_clarification(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Implement the clarification dispatcher.
+    #   1. Validate inp["question"] is a string and inp["ambiguity_between"] is a list of
+    #      at least 2 entries; otherwise return _err("permanent", False, ...).
+    #   2. Record the asked clarification in session.clarifications_asked (so the runner
+    #      can count it).
+    #   3. Substring-match the question (case-insensitive) against the keys in
+    #      session.clarification_responses; if any key appears in the question, return
+    #      _ok({"claimant_reply": <the matching reply>}).
+    #   4. Otherwise return _ok({"claimant_reply": "NO_RESPONSE"}).
+    prompt_q = inp.get("question")
+    candidates = inp.get("ambiguity_between")
+    if not isinstance(prompt_q, str) or not prompt_q.strip():
+        return _err("permanent", False, "question must be a non-empty string")
+    if not isinstance(candidates, list) or len(candidates) < 2:
+        return _err("permanent", False, "ambiguity_between must contain at least two items")
+
+    session.clarifications_asked.append(
+        {"question": prompt_q, "ambiguity_between": list(candidates)}
     )
 
+    lowered_q = prompt_q.lower()
+    for trigger_key, scripted_reply in session.clarification_responses.items():
+        if trigger_key.lower() in lowered_q:
+            return _ok({"claimant_reply": scripted_reply})
 
-# ---------------------------------------------------------------------------
-# Positive evidence — stop_reason is the value that breaks the while loop
-# ---------------------------------------------------------------------------
-def test_stop_reason_is_loop_control() -> None:
-    """loop.py references `stop_reason` AND a `while` loop exits via return/raise on it."""
-    # TODO: Parse LOOP_PY. Walk the tree:
-    #   1. Assert there is at least one reference to `stop_reason` (either as an
-    #      ast.Attribute named `stop_reason` or an ast.Name named `stop_reason`).
-    #   2. Find every ast.While node. For at least one of them, the unparsed body
-    #      must mention BOTH "stop_reason" AND ("return" OR "raise"). That is what
-    #      "the loop exits on stop_reason" looks like at the AST level.
-    # Fail with a clear message if either condition is missing.
-    syntax_tree = _parse(LOOP_PY)
-    stop_refs = [
-        n
-        for n in ast.walk(syntax_tree)
-        if (isinstance(n, ast.Attribute) and n.attr == "stop_reason")
-        or (isinstance(n, ast.Name) and n.id == "stop_reason")
-    ]
-    assert stop_refs, "loop.py does not reference stop_reason anywhere"
-
-    loops = [n for n in ast.walk(syntax_tree) if isinstance(n, ast.While)]
-    assert loops, "loop.py contains no while loop"
-
-    exits_on_stop_reason = False
-    for loop_node in loops:
-        rendered_body = "\n".join(ast.unparse(stmt) for stmt in loop_node.body)
-        if "stop_reason" in rendered_body and ("return" in rendered_body or "raise" in rendered_body):
-            exits_on_stop_reason = True
-            break
-
-    assert exits_on_stop_reason, (
-        "No while loop in loop.py exits via return or raise alongside a stop_reason check"
-    )
+    return _ok({"claimant_reply": "NO_RESPONSE"})
 
 
-# ---------------------------------------------------------------------------
-# Decision-tree-in-Python — no `if claim_type == "..."` branches in the package
-# ---------------------------------------------------------------------------
-def test_no_claim_type_equality_branching_in_package() -> None:
-    """Decision logic about claim type lives in the model, not in Python.
+def _t_route_to_adjuster(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Implement the routing terminal tool.
+    #   1. Guard against double-terminal: if session.terminal_called, return an error.
+    #   2. Validate inp["queue"] is in CLAIM_TYPES and inp["claim_summary"] is a string.
+    #   3. Require session.classification and session.severity to be set; otherwise error.
+    #   4. Build the routing record (claim_id, policy_id, claim_type, severity, confidence,
+    #      rationale, claim_summary, case_facts) and assign it to session.routing.
+    #   5. Append the record to runs/<run>/queues/<queue>.jsonl via _append_jsonl.
+    #   6. Return _ok({"routed": True, "queue": queue}).
+    if session.terminal_called:
+        return _err("permanent", False, "a terminal tool has already been invoked")
 
-    tools.py is exempt (it defines the enum in input_schema).
-    pricing.py is exempt (it may map claim_type to per-queue cost weights).
-    """
-    # TODO: Walk every .py file under PKG (recursively). Skip tools.py,
-    # pricing.py, and __init__.py. For each file, parse the AST, find every ast.Compare
-    # whose operators include ast.Eq and whose left operand is a Name/Attribute named
-    # "claim_type" compared against a string Constant. Collect "filename:lineno: <expr>"
-    # for each match. Assert the list is empty; recommend in the failure message that
-    # you move the decision into the model via tool calls.
-    ignored_files = {"tools.py", "pricing.py", "__init__.py"}
-    matches: list[str] = []
+    target_queue = inp.get("queue")
+    summary_text = inp.get("claim_summary")
+    if target_queue not in CLAIM_TYPES:
+        return _err("permanent", False, f"queue must be one of {CLAIM_TYPES}")
+    if not isinstance(summary_text, str) or not summary_text.strip():
+        return _err("permanent", False, "claim_summary must be a non-empty string")
+    if session.classification is None:
+        return _err("permanent", False, "classify_claim must complete before routing")
+    if session.severity is None:
+        return _err("permanent", False, "assess_severity must complete before routing")
 
-    for py_path in PKG.rglob("*.py"):
-        if py_path.name in ignored_files:
-            continue
-        file_ast = _parse(py_path)
-        for node in ast.walk(file_ast):
-            if isinstance(node, ast.Compare) and any(isinstance(op, ast.Eq) for op in node.ops):
-                lhs = node.left
-                lhs_attr = (
-                    lhs.attr
-                    if isinstance(lhs, ast.Attribute)
-                    else lhs.id
-                    if isinstance(lhs, ast.Name)
-                    else None
-                )
-                if lhs_attr == "claim_type" and any(
-                    isinstance(rhs, ast.Constant) and isinstance(rhs.value, str)
-                    for rhs in node.comparators
-                ):
-                    matches.append(f"{py_path.name}:{node.lineno}: {ast.unparse(node)}")
+    routing_entry = {
+        "claim_id": session.claim_id,
+        "policy_id": session.policy_id,
+        "claim_type": session.classification["claim_type"],
+        "severity": session.severity["severity"],
+        "confidence": session.classification["confidence"],
+        "rationale": session.classification["rationale"],
+        "claim_summary": summary_text,
+        "case_facts": dict(session.case_facts),
+    }
+    session.routing = routing_entry
+    _append_jsonl(session.run_dir / "queues" / f"{target_queue}.jsonl", routing_entry)
+    return _ok({"routed": True, "queue": target_queue})
 
-    assert not matches, (
-        "Found claim_type string equality branches outside exempt modules; "
-        "move the decision into the model via tool calls instead: "
-        + ", ".join(matches)
-    )
+
+def _t_escalate_to_human(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Implement the escalation terminal tool.
+    #   1. Guard against double-terminal: if session.terminal_called, return an error.
+    #   2. Validate inp["reason"] is a string and inp["structured_summary"] is a dict
+    #      containing all required keys: policy_id, root_cause, candidate_claim_types,
+    #      case_facts, recommended_action, confidence. Return an error listing any missing
+    #      fields by name.
+    #   3. Build the escalation record (claim_id, policy_id, reason, **structured_summary,
+    #      case_facts_at_escalation) and assign it to session.escalation.
+    #   4. Append it to runs/<run>/escalations.jsonl via _append_jsonl.
+    #   5. Return _ok({"escalated": True}).
+    if session.terminal_called:
+        return _err("permanent", False, "a terminal tool has already been invoked")
+
+    escalation_reason = inp.get("reason")
+    summary_payload = inp.get("structured_summary")
+    if not isinstance(escalation_reason, str) or not escalation_reason.strip():
+        return _err("permanent", False, "reason must be a non-empty string")
+    if not isinstance(summary_payload, dict):
+        return _err("permanent", False, "structured_summary must be a dict")
+
+    mandatory_keys = {
+        "policy_id",
+        "root_cause",
+        "candidate_claim_types",
+        "case_facts",
+        "recommended_action",
+        "confidence",
+    }
+    absent_keys = sorted(mandatory_keys - set(summary_payload.keys()))
+    if absent_keys:
+        return _err(
+            "permanent",
+            False,
+            f"structured_summary missing required fields: {', '.join(absent_keys)}",
+        )
+
+    escalation_entry = {
+        "claim_id": session.claim_id,
+        "policy_id": session.policy_id,
+        "reason": escalation_reason,
+        **summary_payload,
+        "case_facts_at_escalation": dict(session.case_facts),
+    }
+    session.escalation = escalation_entry
+    _append_jsonl(session.run_dir / "escalations.jsonl", escalation_entry)
+    return _ok({"escalated": True})
+
+
+# ----------------------------------------------------------------------------
+# Dispatcher
+# ----------------------------------------------------------------------------
+
+
+_DISPATCH = {
+    "lookup_policy": _t_lookup_policy,
+    "record_claim_fact": _t_record_claim_fact,
+    "classify_claim": _t_classify_claim,
+    "assess_severity": _t_assess_severity,
+    "request_clarification": _t_request_clarification,
+    "route_to_adjuster": _t_route_to_adjuster,
+    "escalate_to_human": _t_escalate_to_human,
+}
+
+
+def make_executor(session: ClaimSession) -> Executor:
+    """Return a ToolExecutor callable bound to this session."""
+
+    def execute(name: str, tool_input: dict[str, Any]) -> str:
+        handler = _DISPATCH.get(name)
+        if handler is None:
+            return _err("permanent", False, f"unknown tool: {name}")
+        try:
+            return handler(session, tool_input)
+        except Exception as exc:
+            # Defensive: anything raised inside a handler becomes a graceful error,
+            # never crashes the loop.
+            return _err("transient", True, f"{type(exc).__name__}: {exc}")
+
+    return execute
+
+
+# Type alias for clarity; the loop only sees a Callable.
+Executor = Any
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
