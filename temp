@@ -1,49 +1,24 @@
-"""Canonical token counting for the retail_context project.
+You are condensing a resolved customer-support conversation segment into a compact factual record for the middle zone of a longer context window. Downstream agents rely on this summary to recover exact transactional facts without re-reading full dialogue.
 
-Methodology — two paths planned:
+# Required Structure
 
-1. **SDK path (preferred)** — Anthropic `messages.count_tokens` endpoint
-   (model-authoritative). Active when `ANTHROPIC_API_KEY` is set.
-2. **Heuristic path (fallback)** — `len(text) / 3.8` (a documented Claude
-   tokenizer approximation, ~3.8 characters per token in English). Active when
-   no API key is available (e.g., local development against the Claude Code
-   subscription, where the count_tokens endpoint is not exposed via the CLI).
+Return ONLY the Markdown structure below (no introductory text, no closing notes, no code fences):
 
-Tokenization specifics are out of scope, so the choice of algorithm does not
-matter here. What matters is that *every* measurement in this
-project flows through this single function. The active methodology is recorded
-in `runs/<run_id>/budget.json` so the reviewer can interpret the numbers.
+**Outcome.** <one past-tense sentence stating what was resolved>
 
-The current build only implements the heuristic path. Exercise 3 expands it.
-"""
-from __future__ import annotations
+**Key facts.**
+- <bullet 1>
+- <bullet 2>
+- <bullet 3>
+- <bullet 4 (optional)>
+- <bullet 5 (optional)>
+- <bullet 6 (optional)>
 
-import os
-from functools import lru_cache
+**Resolution.** <one sentence stating the final state at segment close>
 
-from retail_context.client import get_client, get_model
+# Rules & Budget
 
-_CHARS_PER_TOKEN = 3.8
-
-
-def methodology() -> str:
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        return "Anthropic messages.count_tokens endpoint (model-authoritative)"
-    return f"len(text) / {_CHARS_PER_TOKEN} heuristic (no API key available)"
-
-
-@lru_cache(maxsize=4096)
-def count(text: str) -> int:
-    if not text:
-        return 0
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        resp = get_client().messages.count_tokens(
-            model=get_model(),
-            messages=[{"role": "user", "content": text}],
-        )
-        return int(resp.input_tokens)
-    return max(1, int(len(text) / _CHARS_PER_TOKEN))
-
-
-def count_many(texts: list[str]) -> int:
-    return sum(count(t) for t in texts)
+- **Verbatim fidelity**: Copy exact IDs, amounts, dates, error codes, and status tokens verbatim from the transcript; never round or paraphrase (for example, keep `$48.99` rather than writing "around $50").
+- **Key facts scope**: Include 3–6 concise bullets covering specific decision-relevant facts (amounts, IDs, statuses, dates, reasons). Omit emotion/tone commentary and step-by-step tool/agent narration.
+- **Resolution alignment**: State the closing status clearly so it matches the recorded status in the transcript.
+- **Token ceiling**: Keep total output strictly at or below **500 tokens** (target around ~300 tokens).
