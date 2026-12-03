@@ -1,64 +1,60 @@
-"""The system prompt that drives the claims intake agent.
+"""Deterministic tool-output pruning for the verbose `lookup_order` response.
 
-This is the only place where the *domain* of insurance claims handling
-appears in prose. The harness is generic; the prompt teaches the model how
-to use the tools and when to escalate.
+The "Tool Context Pruning" pattern: application-side filtering
+of a verbose tool result so only the fields needed for the immediate decision survive
+into context. For return/refund reasoning, exactly five fields matter — order identity,
+when it was placed, what it cost, whether it shipped, and the return-window deadline.
+
+Why each kept field is the only one that matters for return/refund reasoning:
+  - order_id: Identifies the exact order being evaluated so refund or return actions attach to the right record.
+  - order_date: Establishes when the purchase occurred to verify timing and return-window eligibility.
+  - order_total_usd: Sets the upper dollar bound on any refund or partial credit issued.
+  - fulfillment_status: Determines whether the order should be canceled before shipment or processed as a return after delivery.
+  - return_eligible_until: Gives the cutoff date required to confirm whether the item is still inside its return window.
+
+Implementation: deterministic field selection (no LLM call). The pruner has no
+`anthropic` import — enforced by an AST audit.
 """
+from __future__ import annotations
 
-# TODO: Write the system prompt that drives the agent. Cover, in this order:
-#   1. Role — claims intake specialist for a property insurance carrier.
-#   2. The four claim types (property_damage, theft, liability, auto) with concrete examples
-#      that distinguish edge cases (e.g., water damage from your own plumbing is property_damage;
-#      water damage from a neighbor's negligence is liability).
-#   3. The three severity buckets (low / medium / high) with dollar-amount and injury cues.
-#   4. The process the agent should follow:
-#       a. Look up the policy early via lookup_policy.
-#       b. As facts arrive, call record_claim_fact once per distinct fact.
-#       c. If the claim type is genuinely ambiguous, call request_clarification ONCE per
-#          missing piece of information. Use ambiguity_between to name the candidates.
-#       d. Call classify_claim exactly once with claim_type, confidence in [0,1], rationale.
-#       e. Call assess_severity exactly once with severity and rationale.
-#       f. Choose exactly one terminal tool:
-#            - route_to_adjuster when confidence is at least 0.6 and severity is set
-#            - escalate_to_human otherwise, or when the claim cannot be routed safely
-#       g. After the terminal call, respond with a one-sentence confirmation and stop.
-#   5. Constraints:
-#       - NO_RESPONSE means the claimant cannot answer. Do not re-ask. Commit or escalate.
-#       - Never call both terminal tools. Pick one.
-#       - Tool errors arrive as JSON with is_error: true. Read the message and adapt.
-#       - Do not invent facts.
+# TODO (Exercise 1): Replace with the exact 5-field tuple, in OUTPUT ORDER.
+# These are the only fields the pruner returns; everything else in the raw
+# response is dropped. The output dict preserves this declaration order.
 #
-# The prompt is the place where the model's *decision authority* is named. The harness can
-# only execute the tools the model picks; the prompt tells the model when to pick which.
-SYSTEM_PROMPT = """\
-1. Role
-You act as a property insurance claims intake specialist evaluating incoming first-notice-of-loss submissions and determining whether each claim can be routed cleanly to an adjuster queue or requires human escalation.
+# The 5 fields: order_id, order_date, order_total_usd, fulfillment_status,
+# return_eligible_until — chosen because they are the *only* fields needed for
+# the agent's return/refund decision.
+KEPT_FIELDS: tuple[str, ...] = (
+    "order_id",
+    "order_date",
+    "order_total_usd",
+    "fulfillment_status",
+    "return_eligible_until",
+)
 
-2. Claim Types and Edge-Case Distinctions
-- property_damage: Physical harm to the insured's own covered structures or interior property, such as a burst pipe or leak from the insured's own plumbing, storm roof damage, or fire inside the home.
-- theft: Unlawful taking or disappearance of property without consent, such as a break-in, stolen electronics or tools, or items taken from a locked car.
-- liability: Bodily injury to another person or damage to someone else's property caused by the insured's fault or premises hazard, such as a guest tripping on steps or water/damage spreading from the insured's unit or negligence into a neighbor's property.
-- auto: Losses involving a motor vehicle on the road or parked, such as a collision, windshield impact, or vehicle damage—distinguishing vehicle-centered incidents from standalone household contents or third-party premises liability.
 
-3. Severity Buckets
-- low: Minor loss generally under roughly $2,000 with no bodily injury.
-- medium: Moderate loss roughly between $2,000 and $25,000, or a straightforward minor injury without severe or ongoing medical risk.
-- high: Severe loss generally above $25,000, major structural/vehicle damage, significant or uncertain injuries, or high operational risk.
+class PrunerMissingFieldError(KeyError):
+    """Raised when the raw tool response is missing one of the required kept fields."""
 
-4. Intake Workflow
-a. Call `lookup_policy` early to verify policy status, coverage terms, and deductible details.
-b. Call `record_claim_fact` once for each distinct fact provided by the claimant.
-c. When key facts leave the claim category genuinely ambiguous, call `request_clarification` once per missing item, passing the competing options in `ambiguity_between`.
-d. Call `classify_claim` once with `claim_type`, `confidence` in [0.0, 1.0], and a concise `rationale`.
-e. Call `assess_severity` once with `severity` and a `rationale`.
-f. Invoke exactly one terminal tool:
-   - Call `route_to_adjuster` when `confidence` >= 0.6, severity is recorded, and the claim can be handled through standard queue routing.
-   - Call `escalate_to_human` when `confidence` < 0.6 or when ambiguity, missing facts, coverage questions, or risk make automated routing unsafe.
-g. Once a terminal tool has been called, give a single-sentence confirmation and stop without making additional tool calls.
 
-5. Rules and Constraints
-- A reply of `NO_RESPONSE` means no further answer is available from the claimant; do not repeat the clarification question—proceed to classify/route or escalate.
-- Never invoke both `route_to_adjuster` and `escalate_to_human` on the same claim.
-- If a tool returns JSON with `is_error: true`, inspect `message` and adjust your next step rather than repeating invalid inputs blindly.
-- Never fabricate or assume facts not supported by the policy lookup, intake input, or recorded clarification replies.
-"""
+def prune_lookup_order(raw: dict) -> dict:
+    # TODO (Exercise 1): Implement deterministic field selection.
+    #
+    # 1. Check that every name in KEPT_FIELDS is present as a key in `raw`.
+    #    If any are missing, raise PrunerMissingFieldError with a message
+    #    that lists the missing field names — the agent needs to *notice*
+    #    the upstream tool returned an incomplete record, not silently
+    #    propagate it.
+    #
+    # 2. Return a new dict containing exactly the KEPT_FIELDS, in their
+    #    declaration order. (Preserving the order is part of the contract;
+    #    tests/test_pruner.py asserts on it.)
+    #
+    # Do NOT add an `anthropic` import here — the pruner is deterministic by
+    # design. The AST audit will flag any LLM-driven implementation.
+    absent = [key for key in KEPT_FIELDS if key not in raw]
+    if absent:
+        raise PrunerMissingFieldError(
+            f"Missing required kept fields in lookup_order response: {', '.join(absent)}"
+        )
+    return {key: raw[key] for key in KEPT_FIELDS}
