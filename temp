@@ -1,17 +1,82 @@
-section_tokens = assembled.section_tokens()
-    total = assembled.total_tokens()
-    budget: dict[str, Any] = {
-        "token_counter_methodology": tokens.methodology(),
-        "baseline_tokens": baseline,
-        "assembled_tokens": total,
-        "reduction_pct": round((1 - total / baseline) * 100, 2) if baseline else 0,
-        "per_section_tokens": section_tokens,
-        "compression_api": {
-            issue_id: {
-                "input_tokens": summary.input_tokens,
-                "output_tokens": summary.output_tokens,
-            }
-            for issue_id, summary in compressed.summaries.items()
-        },
-    }
-    (run_dir / "budget.json").write_text(json.dumps(budget, indent=2))
+"""Position-aware context assembly.
+
+Layout (top → bottom):
+  # Case Facts                       — top boundary, structured (≤ 600 tokens)
+  # Resolved: Refund inquiry         — middle, compressible zone (≤ 500 tokens)
+  # Resolved: Subscription cancellation — middle, compressible zone (≤ 500 tokens)
+  # Active issue: Payment-method update — bottom boundary, byte-exact verbatim
+
+This places key findings at both context boundaries (Case Facts at top, the
+active turn-by-turn at bottom against the new user turn) and lets the resolved
+narrative occupy the lower-attention middle. Sections are exclusive — no
+interleaving.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from retail_context.case_facts import CaseFacts
+from retail_context.compressor import Compressed
+from retail_context.tokens import count
+
+RESOLVED_TITLES: dict[str, str] = {
+    "refund": "# Resolved: Refund inquiry",
+    "subscription": "# Resolved: Subscription cancellation",
+}
+ACTIVE_TITLES: dict[str, str] = {
+    "payment_update": "# Active issue: Payment-method update",
+}
+
+
+@dataclass
+class AssembledContext:
+    markdown: str
+    case_facts_block: str
+    resolved_blocks: dict[str, str]
+    active_block: str
+    active_raw_text: str  # byte-exact verbatim source for the active segment
+
+    def section_tokens(self) -> dict[str, int]:
+        sections = {"case_facts": count(self.case_facts_block)}
+        for issue_id, block in self.resolved_blocks.items():
+            sections[f"resolved_{issue_id}"] = count(block)
+        sections["active"] = count(self.active_block)
+        return sections
+
+    def total_tokens(self) -> int:
+        return count(self.markdown)
+
+
+def build(case_facts: CaseFacts, compressed: Compressed) -> AssembledContext:
+    top_block = f"{case_facts.to_markdown().rstrip()}\n"
+
+    resolved_blocks: dict[str, str] = {}
+    for issue_id in ("refund", "subscription"):
+        if issue_id not in compressed.summaries:
+            raise KeyError(f"Missing required resolved summary for issue: {issue_id}")
+        header = RESOLVED_TITLES[issue_id]
+        summary_body = compressed.summaries[issue_id].text.strip()
+        resolved_blocks[issue_id] = f"{header}\n\n{summary_body}\n"
+
+    active_header = ACTIVE_TITLES.get(
+        compressed.active_issue_id,
+        f"# Active issue: {compressed.active_issue_id}",
+    )
+    active_block = f"{active_header}\n\n{compressed.active_text}\n"
+
+    markdown = "\n".join(
+        [
+            top_block,
+            resolved_blocks["refund"],
+            resolved_blocks["subscription"],
+            active_block,
+        ]
+    )
+
+    return AssembledContext(
+        markdown=markdown,
+        case_facts_block=top_block,
+        resolved_blocks=resolved_blocks,
+        active_block=active_block,
+        active_raw_text=compressed.active_text,
+    )
