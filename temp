@@ -1,169 +1,328 @@
-"""The agentic loop.
+"""Tool schemas and dispatcher.
 
-The defining contract:
-- Control flow is driven by `response.stop_reason`.
-- Loop continues iff stop_reason == "tool_use".
-- Loop returns iff stop_reason == "end_turn".
-- Any other stop_reason raises UnexpectedStopReason.
+Seven tools, registered with Anthropic tool-use shape. The dispatcher returns
+serialized JSON strings to be wrapped as `tool_result` content. Errors follow
+the "Graceful Tool Failure" shape:
 
-No string-membership tests against assistant text drive control flow here.
-No integer-literal iteration cap is the primary stopping mechanism.
-A Budget (token + wall-clock, sourced from config) is the safety net and raises
-BudgetExceeded if hit — it never silently truncates.
+    {"is_error": true,
+     "error_category": "transient"|"permanent",
+     "is_retryable": bool,
+     "message": "..."}
+
+Errors are never raised to the loop.
 """
 
-import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any, Protocol
+from __future__ import annotations
 
-from claims_intake.budget import Budget
-from claims_intake.tracer import Tracer
+import json
+from pathlib import Path
+from typing import Any
+
+from claims_intake.session import ClaimSession
+
+CLAIM_TYPES = ["property_damage", "theft", "liability", "auto"]
+SEVERITIES = ["low", "medium", "high"]
+
+# ----------------------------------------------------------------------------
+# Schemas — passed verbatim to the Anthropic Messages API as the `tools` arg.
+# ----------------------------------------------------------------------------
+
+# TODO: Populate TOOL_SCHEMAS with the first four tool schemas. Each schema
+# is a dict with "name", "description", and "input_schema". Tool descriptions are read by
+# the model on every turn — write them as if you were teaching the model what each tool is
+# for and *when* to call it. Categorical fields ("claim_type", "severity") must use
+# Anthropic's tool-use `enum` shape against CLAIM_TYPES and SEVERITIES.
+#
+#   - lookup_policy(policy_id: str)
+#     Returns the policy record. Used early in the conversation.
+#   - record_claim_fact(field: str, value: str)
+#     Records one normalized fact (incident_date, location, items_lost, ...).
+#   - classify_claim(claim_type: enum CLAIM_TYPES, confidence: number in [0,1], rationale: str)
+#     Commits the model to a claim type with a confidence score.
+#   - assess_severity(severity: enum SEVERITIES, rationale: str)
+#     Commits the model to a severity bucket.
+#
+# Later tools (request_clarification, route_to_adjuster, escalate_to_human) extend this list.
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "lookup_policy",
+        "description": (
+            "Fetch policy details from the claims store early in intake to verify active "
+            "coverage, deductible terms, and policyholder identity before making decisions."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "policy_id": {
+                    "type": "string",
+                    "description": "Identifier of the policy to retrieve (for example, POL-1001).",
+                }
+            },
+            "required": ["policy_id"],
+        },
+    },
+    {
+        "name": "record_claim_fact",
+        "description": (
+            "Save one structured fact parsed from the claim intake details (such as "
+            "incident_date, location, items_lost, or description). Call once per fact so "
+            "details accumulate on the session case file."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": "string",
+                    "description": "Lowercase snake_case attribute name for the fact.",
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Concise string value extracted for that attribute.",
+                },
+            },
+            "required": ["field", "value"],
+        },
+    },
+    {
+        "name": "classify_claim",
+        "description": (
+            "Record the chosen claim category, confidence level between 0.0 and 1.0, and "
+            "supporting rationale once sufficient facts have been gathered. Favor escalation "
+            "over guessing when confidence is below 0.6."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "claim_type": {
+                    "type": "string",
+                    "enum": CLAIM_TYPES,
+                    "description": "Selected category for the claim.",
+                },
+                "confidence": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "description": "Model confidence score on a 0.0 to 1.0 scale.",
+                },
+                "rationale": {
+                    "type": "string",
+                    "description": "Brief justification tying the chosen claim_type to observed facts.",
+                },
+            },
+            "required": ["claim_type", "confidence", "rationale"],
+        },
+    },
+    {
+        "name": "assess_severity",
+        "description": (
+            "Assign a severity tier and rationale after classifying the claim, accounting "
+            "for damage scope, injury impact, and coverage boundaries."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "severity": {
+                    "type": "string",
+                    "enum": SEVERITIES,
+                    "description": "Severity level for the incident.",
+                },
+                "rationale": {
+                    "type": "string",
+                    "description": "Explanation supporting the assigned severity bucket.",
+                },
+            },
+            "required": ["severity", "rationale"],
+        },
+    },
+]
+
+# ----------------------------------------------------------------------------
+# Errors — Graceful Tool Failure shape
+# ----------------------------------------------------------------------------
 
 
-class UnexpectedStopReason(Exception):
-    pass
-
-
-ToolExecutor = Callable[[str, dict[str, Any]], str]
-"""Takes (tool_name, tool_input) and returns the tool_result content as a string.
-Errors are returned as a serialized JSON string with is_error=true; never raised."""
-
-
-class MessagesClient(Protocol):
-    def create(self, **kwargs: Any) -> Any: ...
-
-
-@dataclass
-class FinalState:
-    messages: list[dict[str, Any]]
-    total_input_tokens: int
-    total_output_tokens: int
-    turn_count: int
-    final_content: list[Any] = field(default_factory=list)
-
-
-def run(
-    *,
-    client: Any,
-    model: str,
-    system: str,
-    tools: list[dict[str, Any]],
-    messages: list[dict[str, Any]],
-    tool_executor: ToolExecutor,
-    budget: Budget,
-    tracer: Tracer,
-    max_tokens: int = 4096,
-) -> FinalState:
-    """Run the agentic loop until the model returns stop_reason == "end_turn".
-
-    The loop condition is `response.stop_reason == "tool_use"` — nothing else.
-    There is no `while turn < N` cap. The Budget object is the safety mechanism.
-    """
-    working_messages = list(messages)
-    turn = 0
-    total_input = 0
-    total_output = 0
-
-    while True:
-        turn += 1
-        budget.check()
-        t0 = time.monotonic()
-        response = client.messages.create(
-            model=model,
-            max_tokens=max_tokens,
-            system=system,
-            tools=tools,
-            messages=working_messages,
-        )
-        latency_ms = (time.monotonic() - t0) * 1000.0
-
-        input_tokens = int(response.usage.input_tokens)
-        output_tokens = int(response.usage.output_tokens)
-        total_input += input_tokens
-        total_output += output_tokens
-        budget.record_input_tokens(input_tokens)
-
-        # TODO:Build a trace record for this turn and write it.
-        # The record is a dict with these keys:
-        #     turn:           the turn counter
-        #     stop_reason:    response.stop_reason
-        #     tool_calls:     a list of {id, name, input} dicts, one per tool_use block
-        #                     in response.content (skip non-tool_use blocks)
-        #     latency_ms:     round(latency_ms, 1)
-        #     input_tokens:   input_tokens
-        #     output_tokens:  output_tokens
-        # Call `tracer.write(record)`.
-        extracted_calls = []
-        for item in response.content:
-            if getattr(item, "type", None) == "tool_use":
-                extracted_calls.append(
-                    {"id": item.id, "name": item.name, "input": item.input}
-                )
-
-        trace_entry = {
-            "turn": turn,
-            "stop_reason": response.stop_reason,
-            "tool_calls": extracted_calls,
-            "latency_ms": round(latency_ms, 1),
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
+def _err(category: str, retryable: bool, message: str) -> str:
+    # TODO: Return a JSON string with these keys (the Graceful Tool Failure shape):
+    #   is_error: True
+    #   error_category: category   ("transient" or "permanent")
+    #   is_retryable: retryable
+    #   message: message
+    # The shape is what tool_result content carries when the model needs to read an error
+    # and adapt rather than crash the loop.
+    return json.dumps(
+        {
+            "is_error": True,
+            "error_category": category,
+            "is_retryable": retryable,
+            "message": message,
         }
-        tracer.write(trace_entry)
+    )
 
-        # TODO:Triage on response.stop_reason. The whole point of the
-        # agentic loop is that THIS is what drives control flow — not the message text,
-        # not a turn count, not the presence of a magic string.
-        #
-        # Case 1: response.stop_reason == "end_turn"
-        #   Append the assistant turn to working_messages:
-        #       {"role": "assistant", "content": response.content}
-        #   Return a FinalState carrying working_messages, the running token totals,
-        #   the turn count, and the final assistant content.
-        #
-        # Case 2: response.stop_reason == "tool_use"
-        #   Append the assistant turn to working_messages (same shape as Case 1).
-        #   For every tool_use block in response.content, call
-        #       tool_executor(block.name, dict(block.input))
-        #   and collect the result into a tool_result block:
-        #       {"type": "tool_result", "tool_use_id": block.id, "content": <result>}
-        #   ALL of these tool_result blocks go into ONE user turn together — not one
-        #   user turn per tool. Append that single user turn to working_messages and
-        #   `continue` the loop.
-        #
-        # Case 3: anything else
-        #   Raise UnexpectedStopReason naming the turn and the offending stop_reason.
-        #   Do NOT silently retry, do NOT guess, do NOT treat max_tokens as success.
-        reason = response.stop_reason
 
-        if reason == "end_turn":
-            working_messages.append({"role": "assistant", "content": response.content})
-            return FinalState(
-                messages=working_messages,
-                total_input_tokens=total_input,
-                total_output_tokens=total_output,
-                turn_count=turn,
-                final_content=list(response.content),
-            )
+def _ok(payload: dict[str, Any]) -> str:
+    # TODO: Return json.dumps(payload). Tool results are always strings;
+    # the model parses them on the next turn.
+    return json.dumps(payload)
 
-        if reason == "tool_use":
-            working_messages.append({"role": "assistant", "content": response.content})
-            batched_results: list[dict[str, Any]] = []
-            for content_block in response.content:
-                if getattr(content_block, "type", None) == "tool_use":
-                    tool_output = tool_executor(
-                        content_block.name, dict(content_block.input)
-                    )
-                    batched_results.append(
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": content_block.id,
-                            "content": tool_output,
-                        }
-                    )
-            working_messages.append({"role": "user", "content": batched_results})
-            continue
 
-        raise UnexpectedStopReason(
-            f"Unexpected stop_reason {reason!r} encountered on turn {turn}"
-        )
+# ----------------------------------------------------------------------------
+# Tool implementations
+# ----------------------------------------------------------------------------
+
+
+def _t_lookup_policy(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Read inp["policy_id"]; if not a string, return a permanent error.
+    # Look it up in session.policies; if missing, return a permanent error naming the id.
+    # Otherwise return the policy dict via _ok(...).
+    policy_key = inp.get("policy_id")
+    if not isinstance(policy_key, str):
+        return _err("permanent", False, "policy_id must be provided as a string")
+    record = session.policies.get(policy_key)
+    if record is None:
+        return _err("permanent", False, f"no policy found with id {policy_key!r}")
+    return _ok(record)
+
+
+def _t_record_claim_fact(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Validate inp["field"] and inp["value"] are both strings; store
+    # session.case_facts[field] = value; return _ok with {"recorded": True, "field": field,
+    # "case_facts_count": len(session.case_facts)}.
+    fact_name = inp.get("field")
+    fact_val = inp.get("value")
+    if not isinstance(fact_name, str) or not isinstance(fact_val, str):
+        return _err("permanent", False, "both field and value must be strings")
+    session.case_facts[fact_name] = fact_val
+    return _ok(
+        {
+            "recorded": True,
+            "field": fact_name,
+            "case_facts_count": len(session.case_facts),
+        }
+    )
+
+
+def _t_classify_claim(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Validate claim_type (in CLAIM_TYPES), confidence (number in [0,1]),
+    # rationale (string). Store session.classification = {claim_type, confidence, rationale}
+    # and return _ok with the recorded values plus {"recorded": True}.
+    ctype = inp.get("claim_type")
+    conf = inp.get("confidence")
+    reason = inp.get("rationale")
+    if ctype not in CLAIM_TYPES:
+        return _err("permanent", False, f"invalid claim_type; expected one of {CLAIM_TYPES}")
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)):
+        return _err("permanent", False, "confidence must be a numeric value between 0.0 and 1.0")
+    score = float(conf)
+    if score < 0.0 or score > 1.0:
+        return _err("permanent", False, "confidence must be within [0.0, 1.0]")
+    if not isinstance(reason, str):
+        return _err("permanent", False, "rationale must be a string")
+
+    classification_data = {
+        "claim_type": ctype,
+        "confidence": score,
+        "rationale": reason,
+    }
+    session.classification = classification_data
+    return _ok({"recorded": True, **classification_data})
+
+
+def _t_assess_severity(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Validate severity (in SEVERITIES) and rationale (string).
+    # Store session.severity = {severity, rationale} and return _ok with the recorded
+    # values plus {"recorded": True}.
+    sev = inp.get("severity")
+    reason = inp.get("rationale")
+    if sev not in SEVERITIES:
+        return _err("permanent", False, f"invalid severity; expected one of {SEVERITIES}")
+    if not isinstance(reason, str):
+        return _err("permanent", False, "rationale must be a string")
+
+    severity_data = {
+        "severity": sev,
+        "rationale": reason,
+    }
+    session.severity = severity_data
+    return _ok({"recorded": True, **severity_data})
+
+
+def _t_request_clarification(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Implement the clarification dispatcher.
+    #   1. Validate inp["question"] is a string and inp["ambiguity_between"] is a list of
+    #      at least 2 entries; otherwise return _err("permanent", False, ...).
+    #   2. Record the asked clarification in session.clarifications_asked (so the runner
+    #      can count it).
+    #   3. Substring-match the question (case-insensitive) against the keys in
+    #      session.clarification_responses; if any key appears in the question, return
+    #      _ok({"claimant_reply": <the matching reply>}).
+    #   4. Otherwise return _ok({"claimant_reply": "NO_RESPONSE"}).
+    return _err("permanent", False, "TODO: _t_request_clarification not implemented yet")
+
+
+def _t_route_to_adjuster(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Implement the routing terminal tool.
+    #   1. Guard against double-terminal: if session.terminal_called, return an error.
+    #   2. Validate inp["queue"] is in CLAIM_TYPES and inp["claim_summary"] is a string.
+    #   3. Require session.classification and session.severity to be set; otherwise error.
+    #   4. Build the routing record (claim_id, policy_id, claim_type, severity, confidence,
+    #      rationale, claim_summary, case_facts) and assign it to session.routing.
+    #   5. Append the record to runs/<run>/queues/<queue>.jsonl via _append_jsonl.
+    #   6. Return _ok({"routed": True, "queue": queue}).
+    return _err("permanent", False, "TODO: _t_route_to_adjuster not implemented yet")
+
+
+def _t_escalate_to_human(session: ClaimSession, inp: dict[str, Any]) -> str:
+    # TODO: Implement the escalation terminal tool.
+    #   1. Guard against double-terminal: if session.terminal_called, return an error.
+    #   2. Validate inp["reason"] is a string and inp["structured_summary"] is a dict
+    #      containing all required keys: policy_id, root_cause, candidate_claim_types,
+    #      case_facts, recommended_action, confidence. Return an error listing any missing
+    #      fields by name.
+    #   3. Build the escalation record (claim_id, policy_id, reason, **structured_summary,
+    #      case_facts_at_escalation) and assign it to session.escalation.
+    #   4. Append it to runs/<run>/escalations.jsonl via _append_jsonl.
+    #   5. Return _ok({"escalated": True}).
+    return _err("permanent", False, "TODO: _t_escalate_to_human not implemented yet")
+
+
+# ----------------------------------------------------------------------------
+# Dispatcher
+# ----------------------------------------------------------------------------
+
+
+_DISPATCH = {
+    "lookup_policy": _t_lookup_policy,
+    "record_claim_fact": _t_record_claim_fact,
+    "classify_claim": _t_classify_claim,
+    "assess_severity": _t_assess_severity,
+    "request_clarification": _t_request_clarification,
+    "route_to_adjuster": _t_route_to_adjuster,
+    "escalate_to_human": _t_escalate_to_human,
+}
+
+
+def make_executor(session: ClaimSession) -> Executor:
+    """Return a ToolExecutor callable bound to this session."""
+
+    def execute(name: str, tool_input: dict[str, Any]) -> str:
+        handler = _DISPATCH.get(name)
+        if handler is None:
+            return _err("permanent", False, f"unknown tool: {name}")
+        try:
+            return handler(session, tool_input)
+        except Exception as exc:
+            # Defensive: anything raised inside a handler becomes a graceful error,
+            # never crashes the loop.
+            return _err("transient", True, f"{type(exc).__name__}: {exc}")
+
+    return execute
+
+
+# Type alias for clarity; the loop only sees a Callable.
+Executor = Any
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
