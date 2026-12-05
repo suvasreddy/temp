@@ -10,29 +10,29 @@ This doc walks four concrete decisions against our codebase: one plan-mode examp
 
 ## 1. Plan-mode example — extracting a shared `useCart` hook
 
-**Task:** Three React components currently duplicate cart-loading, total calculation, and quantity-update logic: `src/components/Cart/Cart.tsx`, `src/components/Checkout/Checkout.tsx`, and `src/components/MiniCart/MiniCart.tsx`. We want to extract a shared `useCart(userId)` hook into a new module under src/hooks/ and refactor all three components to consume it.
+**Task:** Three React components currently duplicate cart-loading, total calculation, and quantity-update logic: `src/components/Cart/Cart.tsx`, `src/components/Checkout/Checkout.tsx`, and `src/components/MiniCart/MiniCart.tsx`. We want to extract a shared `useCart(userId)` hook into a new module under src/hooks/ and update all three components to consume it.
 
 **Why plan mode:** This fits the core plan-mode criteria—large-scale changes, multiple valid approaches, architectural decisions, and multi-file modifications. Three UI surfaces change simultaneously, and the hook interface involves real design trade-offs: should it expose a flat return object (`{ items, total, setQuantity }`) or separate state and action groups, and should loading state live inside the hook or at each call site?
 
-Evaluating those trade-offs in plan mode lets the agent inspect all three components, propose a clean contract, and get team sign-off before editing any source files—**preventing costly rework** if a hastily chosen signature fails to fit `MiniCart`'s lighter rendering needs.
+Evaluating those trade-offs in plan mode lets the agent inspect all three components, propose a clean contract, and get team sign-off before editing any source files to **prevent costly rework** if a hastily chosen signature fails to fit `MiniCart`'s lighter rendering needs.
 
 ---
 
 ## 2. Direct-execution example — enforcing `min: 0` on order quantity
 
-**Task:** Add a `min: 0` constraint to the order item quantity check inside `handle` in `src/api/orders/handler.ts` (and its validation rule in `src/api/_schemas/orders.ts`) so negative quantities are rejected with a 400 error.
+**Task:** Add a `min: 0` check on the quantity field inside a single well-scoped function: `handle` in `src/api/orders/handler.ts`, so negative quantities are rejected immediately.
 
-**Why direct execution:** This matches the direct-execution criterion of a simple, well-scoped change in a single place with zero architectural ambiguity. You already know what the exact diff looks like before invoking Claude; because you can describe the change in one sentence and predict the patch upfront, entering plan mode would only add unnecessary ceremony.
+**Why direct execution:** This matches the direct-execution criterion of a simple, well-scoped change in one function with no architectural ambiguity. You already know what the diff looks like before invoking Claude; if you can describe the change in one sentence and predict the patch, skip planning.
 
 ---
 
 ## 3. Explore-subagent example — inventorying `processRefund` call sites
 
-**Task:** Audit every place in the repository that invokes `processRefund` ahead of a payment gateway migration.
+**Task:** Find every place in the codebase where `processRefund` is called ahead of a payment gateway migration.
 
-**Why the Explore subagent:** Running searches across the repo and reading surrounding handler and service files generates verbose intermediate output—dozens of grep matches, file reads, and test references—that quickly crowds out the main conversation's context window once the final summary is known. Delegating this discovery pass to an Explore subagent isolates that noisy exploration and returns only the distilled inventory: `src/api/orders/refund.ts` and `src/api/billing/issue.ts` both call `processRefund` defined in `src/services/payment.ts`.
+**Why the Explore subagent:** Running searches across the repo and reading surrounding handler and service files generates verbose intermediate output—dozens of grep matches, file reads, and test references—that crowds out the main conversation's context window once the summary is known. Delegating this discovery pass to an Explore subagent handles isolating verbose discovery output and returns a clean summary: `src/api/orders/refund.ts` and `src/api/billing/issue.ts` both call `processRefund` defined in `src/services/payment.ts`.
 
-**Scratchpad pattern:** Using the scratchpad pattern, the Explore subagent records its structured findings (call sites, guard conditions, and covering tests) in a persistent scratchpad file such as tmp/refund-callsites.md so the inventory survives across context compactions and follow-up sessions without re-running the audit.
+**Scratchpad pattern:** Using the scratchpad pattern, the Explore subagent writes its working notes to a scratchpad file such as tmp/refund-callsites.md so the call-site inventory survives across context compactions and follow-up sessions without re-running the exploration.
 
 ---
 
