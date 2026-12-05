@@ -1,63 +1,309 @@
-# Plan mode vs. direct execution — team decision guide
+"""Hot-state schema and atomic disk I/O."""
 
-Choosing between Claude Code's **plan mode** (investigate and propose before changing anything) and **direct execution** (change code immediately) is the single biggest leverage point in how the team uses the harness day-to-day. The wrong mode at either extreme costs us: plan mode for trivial fixes is friction; direct execution for architectural changes burns context and produces rework.
+from __future__ import annotations
 
-> Anchor talk: Knight-Webb, "SWE Is Becoming Plan and Review." Match the execution mode to the uncertainty and blast radius of the change rather than raw line count.
+import os
+import tempfile
+from pathlib import Path
 
-This doc walks four concrete decisions against our codebase: one plan-mode example, one direct-execution example, one Explore-subagent example, and one combined-workflow example.
+from pydantic import BaseModel, ConfigDict, Field
+from typing_extensions import Self
 
----
+MAX_RECENT_HASHES = 20
+HOT_STATE_BYTE_BUDGET = 5_120
 
-## 1. Plan-mode example — extracting a shared `useCart` hook
 
-**Task:** Three React components currently duplicate cart-loading, total calculation, and quantity-update logic: `src/components/Cart/Cart.tsx`, `src/components/Checkout/Checkout.tsx`, and `src/components/MiniCart/MiniCart.tsx`. We want to extract a shared `useCart(userId)` hook into a new module under src/hooks/ and update all three components to consume it.
+class HotState(BaseModel):
+    """In-context shift state. Kept under ~5 KB so it fits in every prompt."""
 
-**Why plan mode:** This fits the core plan-mode criteria—large-scale changes, multiple valid approaches, architectural decisions, and multi-file modifications. Three UI surfaces change simultaneously, and the hook interface involves real design trade-offs: should it expose a flat return object (`{ items, total, setQuantity }`) or separate state and action groups, and should loading state live inside the hook or at each call site?
+    model_config = ConfigDict(frozen=True)
 
-Evaluating those trade-offs in plan mode lets the agent inspect all three components, propose a clean contract, and get team sign-off before editing any source files to **prevent costly rework** if a hastily chosen signature fails to fit `MiniCart`'s lighter rendering needs.
+    # TODO: Declare the four required fields with the right types and constraints.
+    # The state schema uses exactly these names:
+    #   recent_defect_hashes: list[str], capped at MAX_RECENT_HASHES items.
+    #     NOTE: In Pydantic v2 the list-length constraint is `max_length`.
+    #     Older blog posts use `max_items` — that key was renamed and is silently
+    #     ignored, so validation will appear to work but never enforce the cap.
+    #   current_shift_summary: str
+    #   active_alerts: list[str]
+    #   threshold_statuses: dict[str, str]
+    recent_defect_hashes: list[str] = Field(default_factory=list, max_length=MAX_RECENT_HASHES)
+    current_shift_summary: str = ""
+    active_alerts: list[str] = Field(default_factory=list)
+    threshold_statuses: dict[str, str] = Field(default_factory=dict)
 
----
+    def to_json_bytes(self) -> bytes:
+        # TODO: Serialize this model to UTF-8 JSON bytes. Pydantic v2 gives you
+        # `self.model_dump_json()` for the JSON string; encode it as UTF-8.
+        return self.model_dump_json().encode("utf-8")
 
-## 2. Direct-execution example — enforcing `min: 0` on order quantity
+    @classmethod
+    def from_json_bytes(cls, payload: bytes) -> Self:
+        # TODO: Parse JSON bytes back into a HotState instance.
+        return cls.model_validate_json(payload.decode("utf-8"))
 
-**Task:** Add a `min: 0` check on the quantity field inside a single well-scoped function: `handle` in `src/api/orders/handler.ts`, so negative quantities are rejected immediately.
+    @classmethod
+    def from_path(cls, path: Path) -> Self:
+        # TODO: Read the bytes at `path` and parse them into a HotState.
+        return cls.from_json_bytes(path.read_bytes())
 
-**Why direct execution:** This matches the direct-execution criterion of a simple, well-scoped change in one function with no architectural ambiguity. You already know what the diff looks like before invoking Claude; if you can describe the change in one sentence and predict the patch, skip planning.
+    def write_atomic(self, path: Path) -> None:
+        # TODO: Durably write `self.to_json_bytes()` to `path`.
+        #
+        # Requirements:
+        #   1. Make sure the parent directory exists.
+        #   2. Raise ValueError if the serialized payload is larger than
+        #      HOT_STATE_BYTE_BUDGET — the budget is what forces SQL pre-filtering.
+        #   3. Write to a tempfile in the *same* directory as `path`, flush + fsync,
+        #      then swap it in with os.replace().
+        #
+        # Use os.replace, not os.rename. They behave the same on POSIX, but
+        # os.rename fails on Windows when the destination already exists. The
+        # whole point of an atomic write is that the destination *does* exist.
+        encoded = self.to_json_bytes()
+        if len(encoded) > HOT_STATE_BYTE_BUDGET:
+            raise ValueError(
+                f"Serialized hot state ({len(encoded)} bytes) exceeds {HOT_STATE_BYTE_BUDGET} bytes."
+            )
 
----
+        target_dir = path.parent
+        target_dir.mkdir(parents=True, exist_ok=True)
 
-## 3. Explore-subagent example — inventorying `processRefund` call sites
+        temp_file = tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target_dir,
+            delete=False,
+            prefix=".tmp-hot-state-",
+        )
+        temp_path = Path(temp_file.name)
+        try:
+            temp_file.write(encoded)
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        finally:
+            temp_file.close()
 
-**Task:** Find every place in the codebase where `processRefund` is called ahead of a payment gateway migration.
+        try:
+            os.replace(temp_path, path)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
 
-**Why the Explore subagent:** Running searches across the repo and reading surrounding handler and service files generates verbose intermediate output—dozens of grep matches, file reads, and test references—that crowds out the main conversation's context window once the summary is known. Delegating this discovery pass to an Explore subagent handles isolating verbose discovery output and returns a clean summary: `src/api/orders/refund.ts` and `src/api/billing/issue.ts` both call `processRefund` defined in `src/services/payment.ts`.
 
-**Scratchpad pattern:** Using the scratchpad pattern, the Explore subagent writes its working notes to a scratchpad file such as tmp/refund-callsites.md so the call-site inventory survives across context compactions and follow-up sessions without re-running the exploration.
 
----
+==============
 
-## 4. Combined workflow — plan mode for investigation, then direct execution
 
-**Task:** Rename `ordersRepo.findById` to `ordersRepo.getById` in `src/db/orders.ts` to match our repository naming convention (`get*` for single-record lookups, `find*` for multi-record queries).
 
-**Why combined:** Combining plan mode for investigation with direct execution for implementation separates discovery risk from mechanical edits. Before changing any code, we need to verify every caller of `findById` across the repository and confirm no dynamic property lookups exist that plain text search would miss. Once the full call-site list is verified, applying the rename is purely mechanical.
 
-**3-step sequence:**
+"""Warm tier: SQLite-backed defect store with indexed `defects_since` query."""
 
-1. **Plan mode investigates and proposes:** Claude inspects `src/db/orders.ts`, traces all references to `findById` across the codebase, confirms all call sites are static, and presents the exact file list to update.
-2. **Approve the plan:** You review the proposed call-site inventory and sign off.
-3. **Direct execution applies the rename and runs tests:** Claude performs the mechanical rename across the approved files, runs the test suite, and confirms everything passes.
+from __future__ import annotations
 
----
+import sqlite3
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Any
 
-## Quick reference
+# TODO: Build the schema. Three pieces matter:
+#   1. A `defects` table with columns
+#      (id TEXT PRIMARY KEY, ts TEXT NOT NULL, shift TEXT NOT NULL,
+#       component TEXT NOT NULL, severity TEXT NOT NULL, description TEXT NOT NULL).
+#   2. A named index `idx_defects_shift_ts` on `(shift, ts)`.
+#   3. A named index `idx_defects_ts` on `(ts)`. `defects_since` filters on `ts`
+#      without naming a `shift`, so this is the index SQLite can use for it.
+#      Without it the query plan is a full `SCAN defects` and the index test fails.
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS defects (
+    id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    shift TEXT NOT NULL,
+    component TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    description TEXT NOT NULL
+);
 
-| Situation | Mode |
-|-----------|------|
-| Single function, fix is obvious, you can predict the diff | Direct execution |
-| Multi-file refactor, API shape is debatable | Plan mode |
-| Discovery / inventory across the codebase, you'll throw away the intermediate steps | Explore subagent |
-| Investigation-then-mechanical-change | Plan mode → direct execution |
-| Architectural decision (which database, which queue) | Plan mode, possibly with a fork to compare options |
+CREATE INDEX IF NOT EXISTS idx_defects_shift_ts
+    ON defects (shift, ts);
 
-When in doubt: plan mode is recoverable (you can switch to execution), but direct execution on a complex change is not. Default to plan when uncertain.
+CREATE INDEX IF NOT EXISTS idx_defects_ts
+    ON defects (ts);
+"""
+
+
+class WarmStore:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def initialize(self) -> None:
+        # TODO: Make sure the parent directory exists, open a connection, and
+        # run SCHEMA_SQL against it.
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    def insert_many(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        # TODO: Bulk-insert defect rows. Use INSERT OR REPLACE so the same fixture
+        # can be loaded twice without errors. Each row is a mapping with keys
+        # id, ts, shift, component, severity, description.
+        records = [
+            (
+                entry["id"],
+                entry["ts"],
+                entry["shift"],
+                entry["component"],
+                entry["severity"],
+                entry["description"],
+            )
+            for entry in rows
+        ]
+        if not records:
+            return
+
+        sql = """
+            INSERT OR REPLACE INTO defects
+                (id, ts, shift, component, severity, description)
+            VALUES
+                (?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, records)
+
+    def count(self) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("SELECT COUNT(*) FROM defects")
+            return int(cur.fetchone()[0])
+
+    def fetch_by_id(self, defect_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            cur = conn.execute("SELECT * FROM defects WHERE id = ?", (defect_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def column_names(self, table: str) -> list[str]:
+        with self._connect() as conn:
+            cur = conn.execute(f"PRAGMA table_info({table})")
+            return [r["name"] for r in cur.fetchall()]
+
+    def has_index_on(self, table: str, columns: tuple[str, ...]) -> bool:
+        with self._connect() as conn:
+            indexes = conn.execute(f"PRAGMA index_list({table})").fetchall()
+            for idx in indexes:
+                cols = conn.execute(f"PRAGMA index_info({idx['name']})").fetchall()
+                if tuple(c["name"] for c in cols) == columns:
+                    return True
+            return False
+
+    def defects_since(self, since_ts: str, limit: int = 50) -> list[dict[str, Any]]:
+        """Return defects with ts > since_ts, newest first, up to limit rows.
+
+        SQL-side filtering only — no Python-side filtering of severity,
+        component, or time.
+        """
+        # TODO: Run an indexed SELECT against the defects table with `WHERE ts > ?`
+        # ORDER BY ts DESC LIMIT ?, parameterised. Do not pull the whole table
+        # into Python and filter in a list comprehension.
+        sql = """
+            SELECT id, ts, shift, component, severity, description
+            FROM defects
+            WHERE ts > ?
+            ORDER BY ts DESC
+            LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (since_ts, limit)).fetchall()
+            return [dict(item) for item in rows]
+
+    def explain_defects_since(self, since_ts: str, limit: int = 50) -> list[tuple[Any, ...]]:
+        # TODO: Return the rows that `EXPLAIN QUERY PLAN` produces for the
+        # same SELECT as defects_since. Each row is (id, parent, notused, detail);
+        # callers will check the index name shows up in the `detail` column.
+        plan_sql = """
+            EXPLAIN QUERY PLAN
+            SELECT id, ts, shift, component, severity, description
+            FROM defects
+            WHERE ts > ?
+            ORDER BY ts DESC
+            LIMIT ?
+        """
+        with self._connect() as conn:
+            entries = conn.execute(plan_sql, (since_ts, limit)).fetchall()
+            return [tuple(entry) for entry in entries]
+
+    def top_components_for_month(self, year: int, month: int, n: int = 3) -> list[tuple[str, int]]:
+        # TODO: Return the top-N components for a given year+month, as
+        # (component, count) pairs, ordered by count DESC then component ASC.
+        # Use a LIKE filter on the `ts` column to scope by month.
+        month_prefix = f"{year:04d}-{month:02d}-%"
+        sql = """
+            SELECT component, COUNT(*) AS defect_count
+            FROM defects
+            WHERE ts LIKE ?
+            GROUP BY component
+            ORDER BY defect_count DESC, component ASC
+            LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (month_prefix, n)).fetchall()
+            return [(row["component"], int(row["defect_count"])) for row in rows]
+
+    def count_for_month(self, year: int, month: int) -> int:
+        # TODO: Return the total defect count for the given year+month.
+        month_prefix = f"{year:04d}-{month:02d}-%"
+        sql = "SELECT COUNT(*) FROM defects WHERE ts LIKE ?"
+        with self._connect() as conn:
+            row = conn.execute(sql, (month_prefix,)).fetchone()
+            return int(row[0])
+
+
+
+++=========
+
+
+
+"""Cold tier: monthly Markdown summaries derived deterministically from the warm tier."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from .warm import WarmStore
+
+
+@dataclass
+class ColdStore:
+    store: WarmStore
+    cold_dir: Path
+
+    def write_monthly_summary(self, year: int, month: int) -> Path:
+        # TODO: Produce a Markdown file at `self.cold_dir / "YYYY-MM.md"` with:
+        #   - A heading `# YYYY-MM`
+        #   - A `Total defects: N` line (from WarmStore.count_for_month)
+        #   - A "## Top components" section listing the top-3 components by
+        #     count (from WarmStore.top_components_for_month), one per bullet
+        # An empty month should still produce a valid file with `Total defects: 0`.
+        # Return the path to the written file.
+        self.cold_dir.mkdir(parents=True, exist_ok=True)
+        stamp = f"{year:04d}-{month:02d}"
+        total_count = self.store.count_for_month(year, month)
+        ranked_components = self.store.top_components_for_month(year, month, n=3)
+
+        report_lines = [
+            f"# {stamp}",
+            "",
+            f"Total defects: {total_count}",
+            "",
+            "## Top components",
+        ]
+        for comp_name, comp_total in ranked_components:
+            report_lines.append(f"- {comp_name}: {comp_total}")
+
+        out_path = self.cold_dir / f"{stamp}.md"
+        out_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+        return out_path
