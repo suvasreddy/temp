@@ -1,3 +1,63 @@
-## Why `context: fork`
+# Plan mode vs. direct execution — team decision guide
 
-Running in a forked context keeps verbose intermediate output **out of the main session** so working-tree scans, diff inspections, and enumeration traces never pollute the main conversation once the summary returns. Conceptually, `context: fork` is a Claude Code product feature operating at the skill-invocation layer that is analogous to the **Branching Reality** pattern (similar to session-level `fork_session`): start from a shared baseline, branch into an isolated exploration whose intermediate output stays contained, and return only the final summary to the parent session.
+Choosing between Claude Code's **plan mode** (investigate and propose before changing anything) and **direct execution** (change code immediately) is the single biggest leverage point in how the team uses the harness day-to-day. The wrong mode at either extreme costs us: plan mode for trivial fixes is friction; direct execution for architectural changes burns context and produces rework.
+
+> Anchor talk: Knight-Webb, "SWE Is Becoming Plan and Review." Match the execution mode to the uncertainty and blast radius of the change rather than raw line count.
+
+This doc walks four concrete decisions against our codebase: one plan-mode example, one direct-execution example, one Explore-subagent example, and one combined-workflow example.
+
+---
+
+## 1. Plan-mode example — extracting a shared `useCart` hook
+
+**Task:** Three React components currently duplicate cart-loading, total calculation, and quantity-update logic: `src/components/Cart/Cart.tsx`, `src/components/Checkout/Checkout.tsx`, and `src/components/MiniCart/MiniCart.tsx`. We want to extract a shared `useCart(userId)` hook into a new module under src/hooks/ and refactor all three components to consume it.
+
+**Why plan mode:** This fits the core plan-mode criteria—large-scale changes, multiple valid approaches, architectural decisions, and multi-file modifications. Three UI surfaces change simultaneously, and the hook interface involves real design trade-offs: should it expose a flat return object (`{ items, total, setQuantity }`) or separate state and action groups, and should loading state live inside the hook or at each call site?
+
+Evaluating those trade-offs in plan mode lets the agent inspect all three components, propose a clean contract, and get team sign-off before editing any source files—**preventing costly rework** if a hastily chosen signature fails to fit `MiniCart`'s lighter rendering needs.
+
+---
+
+## 2. Direct-execution example — enforcing `min: 0` on order quantity
+
+**Task:** Add a `min: 0` constraint to the order item quantity check inside `handle` in `src/api/orders/handler.ts` (and its validation rule in `src/api/_schemas/orders.ts`) so negative quantities are rejected with a 400 error.
+
+**Why direct execution:** This matches the direct-execution criterion of a simple, well-scoped change in a single place with zero architectural ambiguity. You already know what the exact diff looks like before invoking Claude; because you can describe the change in one sentence and predict the patch upfront, entering plan mode would only add unnecessary ceremony.
+
+---
+
+## 3. Explore-subagent example — inventorying `processRefund` call sites
+
+**Task:** Audit every place in the repository that invokes `processRefund` ahead of a payment gateway migration.
+
+**Why the Explore subagent:** Running searches across the repo and reading surrounding handler and service files generates verbose intermediate output—dozens of grep matches, file reads, and test references—that quickly crowds out the main conversation's context window once the final summary is known. Delegating this discovery pass to an Explore subagent isolates that noisy exploration and returns only the distilled inventory: `src/api/orders/refund.ts` and `src/api/billing/issue.ts` both call `processRefund` defined in `src/services/payment.ts`.
+
+**Scratchpad pattern:** Using the scratchpad pattern, the Explore subagent records its structured findings (call sites, guard conditions, and covering tests) in a persistent scratchpad file such as tmp/refund-callsites.md so the inventory survives across context compactions and follow-up sessions without re-running the audit.
+
+---
+
+## 4. Combined workflow — plan mode for investigation, then direct execution
+
+**Task:** Rename `ordersRepo.findById` to `ordersRepo.getById` in `src/db/orders.ts` to match our repository naming convention (`get*` for single-record lookups, `find*` for multi-record queries).
+
+**Why combined:** Combining plan mode for investigation with direct execution for implementation separates discovery risk from mechanical edits. Before changing any code, we need to verify every caller of `findById` across the repository and confirm no dynamic property lookups exist that plain text search would miss. Once the full call-site list is verified, applying the rename is purely mechanical.
+
+**3-step sequence:**
+
+1. **Plan mode investigates and proposes:** Claude inspects `src/db/orders.ts`, traces all references to `findById` across the codebase, confirms all call sites are static, and presents the exact file list to update.
+2. **Approve the plan:** You review the proposed call-site inventory and sign off.
+3. **Direct execution applies the rename and runs tests:** Claude performs the mechanical rename across the approved files, runs the test suite, and confirms everything passes.
+
+---
+
+## Quick reference
+
+| Situation | Mode |
+|-----------|------|
+| Single function, fix is obvious, you can predict the diff | Direct execution |
+| Multi-file refactor, API shape is debatable | Plan mode |
+| Discovery / inventory across the codebase, you'll throw away the intermediate steps | Explore subagent |
+| Investigation-then-mechanical-change | Plan mode → direct execution |
+| Architectural decision (which database, which queue) | Plan mode, possibly with a fork to compare options |
+
+When in doubt: plan mode is recoverable (you can switch to execution), but direct execution on a complex change is not. Default to plan when uncertain.
