@@ -1,26 +1,114 @@
 ---
-description: Enforces handler contracts, error signaling, and database boundaries for API handlers
-paths:
-- "src/api/**/*"
+description: Perform a read-only team PR review against repository conventions and standards
+argument-hint: <pr-number | diff-range | file-path>
+allowed-tools:
+  - Read
+  - Grep
+  - Glob
+  - Bash(git diff:*)
+  - Bash(git log:*)
+  - Bash(git show:*)
+  - Bash(git status:*)
+  - Bash(gh pr diff:*)
+  - Bash(gh pr view:*)
+  - Bash(gh pr checks:*)
 ---
 
-# API handler rules
+# /review — team PR review
 
-- Export handlers using the typed `async function handle(req: ApiRequest<TBody>): Promise<ApiResponse<TOut>>` signature and let the adapter serialize the response rather than calling `res.send` directly.
-- Signal client and lookup failures by throwing `ApiError` instances (such as `400` for schema validation or `404` for missing entities) instead of returning raw status objects.
-- Access persistence exclusively through repository modules in `src/db/` rather than importing database connection pools or ORM clients into route handlers.
+You are reviewing the diff identified by `$ARGUMENTS` against this repository's conventions. Apply the path-scoped rules in `.claude/rules/` (they auto-load based on the files touched) and the shared standards in `.claude/standards/`.
 
-----------
+## Phase 1 — Interview pattern
 
----
-description: Enforces assertion clarity, deterministic timing, and factory usage for co-located test files
-paths:
-- "**/*.test.tsx"
-- "**/*.test.ts"
----
+When a diff leaves author intent or downstream impact ambiguous, ask targeted clarifying questions before emitting findings so you do not post false-positive review comments:
 
-# Test file rules
+- **Dependency additions or removals (`package.json`):** Ask what capability the dependency provides that existing packages cannot cover.
+- **Public API contract or database schema changes:** Ask which consumers or background jobs read this shape and whether backwards compatibility is required.
+- **Refactors without accompanying test updates:** Ask whether existing tests already exercise the refactored paths or if new coverage should be added in this PR.
+- **Cross-cutting changes across UI, API, and DB layers:** Ask whether the changes belong to one cohesive feature or should be split into smaller reviews.
 
-- Do not use UI snapshot assertions; assert explicit rendered elements, text, and user-facing state transitions instead.
-- Build domain fixtures with shared factory helpers in `src/test/factories/` rather than repeating large inline object literals.
-- Keep async tests deterministic by controlling clocks with fake timers instead of raw `setTimeout` delays or live `Date.now()` calls.
+If the PR description already answers these questions, note the context and move directly to Phase 2.
+
+## Phase 2 — Review criteria
+
+### Must report
+
+- **Bugs:** Logic mistakes, missing `await` keywords, race conditions, null/undefined dereferences, or off-by-one errors.
+- **Security:** Unparameterized SQL queries, missing authorization checks, hardcoded credentials, unsafe HTML injection (`dangerouslySetInnerHTML`), or overly permissive CORS rules.
+- **Convention violations:** Breaches of `.claude/rules/` or `.claude/standards/`, such as handlers returning raw `{ status }` objects instead of throwing `ApiError`, handlers querying DB pools directly, or tests using snapshots or `setTimeout`.
+- **Breaking changes:** Unannounced removals or incompatible modifications to exported interfaces, routes, or response payloads.
+- **Migration safety:** Schema migrations that add `NOT NULL` columns without defaults or lock large production tables unsafely.
+
+### Skip
+
+- **Formatting:** Whitespace, semicolons, or line-wrapping handled automatically by Prettier.
+- **Subjective naming:** Alternative variable or helper names when the existing identifier is clear and accurate.
+- **Unencoded style preferences:** Personal coding tastes not documented in `.claude/rules/` or `.claude/standards/`.
+- **Tracked TODOs:** `TODO` comments that already reference a valid issue or ticket ID.
+
+## Phase 3 — Bundling: interacting vs. independent findings
+
+- **Heuristic:** If fixing finding A modifies the same lines or control flow that finding B depends on, treat them as interacting; otherwise treat them as independent.
+- **Interacting findings:** Combine overlapping defects into a single comprehensive finding so the author sees the full context and ordering constraints in one place.
+- **Independent findings:** Emit unrelated issues as separate, sequential items so each problem can be addressed and verified cleanly on its own.
+
+## Phase 4 — Output format
+
+For each finding, produce:
+
+```
+[severity] path/to/file.ts:line
+finding: <one-sentence description>
+fix: <one-sentence recommendation>
+```
+
+Severity is `bug` | `security` | `convention` | `breaking`. End with a one-line verdict: `approve`, `comment`, or `request-changes`.
+
+## Examples
+
+### Example 1 — Independent findings
+
+**Diff:**
+```diff
++export async function fetchCustomer(id: string) {
++  const row = await db.query("SELECT * FROM customers WHERE id = $1", [id]);
++  if (!row) return { status: 404, body: { message: "Missing" } };
++  return { status: 200, body: row };
++}
+```
+
+**Output:**
+```
+[convention] src/api/customers/get.ts:2
+finding: Handler executes `db.query` directly instead of calling a repository function in `src/db/`.
+fix: Move the query into `customersRepo.findById(id)` under `src/db/customers.ts` and call that helper from the handler.
+[convention] src/api/customers/get.ts:3
+finding: Handler returns a raw `{ status: 404 }` response object instead of throwing `ApiError`.
+fix: Throw `new ApiError(404, "NOT_FOUND", \`Customer ${id} not found\`)` so the error middleware formats the response.
+verdict: request-changes
+```
+
+### Example 2 — Interacting findings
+
+**Diff:**
+```diff
++export async function cancelSubscription(subId: string) {
++  const sub = subscriptionsRepo.findById(subId);
++  subscriptionsRepo.markCanceled(subId);
++  billingGateway.haltRecurring(sub.gatewayId);
++  return { status: 200, body: { canceled: true } };
++}
+```
+
+**Output:**
+```
+[bug] src/api/subscriptions/cancel.ts:2-4
+finding: Three interacting issues affect this cancellation flow—`findById` and `markCanceled` are missing `await`, and the external billing halt and database update are not coordinated inside `withTransaction` in safe execution order.
+fix: Wrap the operation in `await withTransaction(async (tx) => { ... })`, await each repository call, and halt recurring billing via `billingGateway.haltRecurring` before marking the subscription canceled in the database.
+verdict: request-changes
+```
+
+## Notes
+
+- This command is project-scoped (`.claude/commands/review.md`) so everyone on the team gets the same review. If you want to layer personal preferences (e.g. a stricter accessibility check on your own PRs), put a `~/.claude/commands/review-strict.md` in your home directory — it will not affect teammates.
+- If a finding requires running code or modifying files to verify, ask the author to run a specific check rather than attempting it from the review session. This command's `allowed-tools` are read-only by design.
