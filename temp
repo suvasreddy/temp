@@ -1,304 +1,126 @@
-"""Three invocation shapes.
-
-thin     — prompt only.
-rich     — hot state + new defects.
-resumed  — prior partial findings + new defects since the last manifest step.
-"""
+"""Incremental crash-recovery manifest backed by JSON lines + fsync."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+import os
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 
-from .state import HotState
+from pydantic import BaseModel, ConfigDict
 
 InvocationShape = Literal["thin", "rich", "resumed"]
 
 
-@dataclass(frozen=True)
-class Invocation:
-    shape: InvocationShape
-    prompt: str
+class Step(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    step_id: str
+    name: str
+    ts: datetime
+    invocation_shape: InvocationShape
+    payload: dict[str, Any]
 
 
-def thin(prompt: str) -> Invocation:
-    # TODO: Return an Invocation with shape="thin" and the prompt unchanged.
-    # The thin shape is for one-shot calls that don't need any project state.
-    return Invocation(shape="thin", prompt=prompt)
+class ManifestState(BaseModel):
+    complete: bool
+    steps: list[Step]
 
 
-def rich(
-    role: str, hot_state: HotState, new_defects: Sequence[Mapping[str, Any]]
-) -> Invocation:
-    # TODO: Build a rich prompt that includes:
-    #   - A one-line role framing ("You are the on-call {role} for Northridge Plant 3.")
-    #   - A "## Current hot state" section listing recent_defect_hashes,
-    #     current_shift_summary, active_alerts, threshold_statuses.
-    #   - A "## New defects since last shift" section enumerating each new defect
-    #     (id / ts / shift / component / severity / description).
-    #   - A trailing instruction asking for: Summary, Findings, Recommended
-    #     actions, and an Updated hot state proposal as a JSON block.
-    # Return an Invocation with shape="rich" and the rendered prompt.
-    hashes_summary = ", ".join(hot_state.recent_defect_hashes) if hot_state.recent_defect_hashes else "none"
-    alerts_summary = ", ".join(hot_state.active_alerts) if hot_state.active_alerts else "none"
-    thresholds_summary = (
-        ", ".join(f"{k}={v}" for k, v in hot_state.threshold_statuses.items())
-        if hot_state.threshold_statuses
-        else "none"
-    )
+class Manifest:
+    def __init__(self, path: Path) -> None:
+        self.path = path
 
-    sections: list[str] = [
-        f"You are the on-call {role} for Northridge Plant 3.",
-        "",
-        "## Current hot state",
-        f"- recent_defect_hashes: {hashes_summary}",
-        f"- current_shift_summary: {hot_state.current_shift_summary}",
-        f"- active_alerts: {alerts_summary}",
-        f"- threshold_statuses: {thresholds_summary}",
-        "",
-        "## New defects since last shift",
-    ]
+    def append_step(self, step: Step) -> None:
+        # TODO: Append a single JSON line for `step` and make it durable.
+        #
+        #   1. Make sure self.path.parent exists.
+        #   2. Open the file in binary append mode: open(self.path, "ab").
+        #      Text mode buffers the write through Python's text layer, so
+        #      `flush()` + `os.fsync()` won't actually guarantee bytes hit disk.
+        #      Use binary append ("ab") for fsync semantics.
+        #   3. Encode `step.model_dump_json() + "\n"` as UTF-8 and write it.
+        #   4. Flush and fsync the file descriptor *before* returning, so a
+        #      crash one nanosecond after this call still leaves the line on disk.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        record_bytes = (step.model_dump_json() + "\n").encode("utf-8")
+        with open(self.path, "ab") as fp:
+            fp.write(record_bytes)
+            fp.flush()
+            os.fsync(fp.fileno())
 
-    for defect in new_defects:
-        sections.append(
-            f"- {defect['id']} / {defect['ts']} / {defect['shift']} / "
-            f"{defect['component']} / {defect['severity']} / {defect['description']}"
-        )
+    @classmethod
+    def load(cls, path: Path) -> ManifestState:
+        # TODO: Read the manifest at `path`.
+        #
+        #   - If the file does not exist, return ManifestState(complete=False, steps=[]).
+        #   - Otherwise, parse each non-empty line as a Step (Step.model_validate_json).
+        #   - `complete` is True iff there is at least one step AND the last
+        #     step's name == "complete". (An empty manifest is *not* complete.)
+        if not path.exists():
+            return ManifestState(complete=False, steps=[])
 
-    sections.extend(
-        [
-            "",
-            "Provide: Summary, Findings, Recommended actions, and an Updated hot state proposal as a JSON block.",
-        ]
-    )
-    return Invocation(shape="rich", prompt="\n".join(sections))
+        loaded_steps: list[Step] = []
+        with open(path, "rb") as fp:
+            for raw in fp:
+                text = raw.decode("utf-8").strip()
+                if text:
+                    loaded_steps.append(Step.model_validate_json(text))
 
-
-def resumed(
-    session_id: str,
-    summary: str,
-    latest_message: str,
-    prior_steps: Sequence[Mapping[str, Any]],
-    new_defects: Sequence[Mapping[str, Any]],
-) -> Invocation:
-    # TODO: Build a resumed prompt with three required sections:
-    #   - "## Prior partial findings" — one line per prior step, showing its
-    #     `name` and a truncated representation of its `payload`.
-    #   - "## Prior summary" — the supplied summary string.
-    #   - "## New defects since last partial step" — enumerate new_defects
-    #     (id / ts / component / severity / description), or "- (none)" if empty.
-    # Close with the latest_message under "## Latest instruction".
-    # Return an Invocation with shape="resumed".
-    blocks: list[str] = [
-        f"[Resumed Session: {session_id}]",
-        "",
-        "## Prior partial findings",
-    ]
-
-    for step in prior_steps:
-        step_name = step.get("name", "step")
-        raw_payload = repr(step.get("payload"))
-        clipped_payload = raw_payload[:100] + ("..." if len(raw_payload) > 100 else "")
-        blocks.append(f"- {step_name}: {clipped_payload}")
-
-    blocks.extend(
-        [
-            "",
-            "## Prior summary",
-            summary,
-            "",
-            "## New defects since last partial step",
-        ]
-    )
-
-    if new_defects:
-        for defect in new_defects:
-            blocks.append(
-                f"- {defect['id']} / {defect['ts']} / {defect['component']} / "
-                f"{defect['severity']} / {defect['description']}"
-            )
-    else:
-        blocks.append("- (none)")
-
-    blocks.extend(
-        [
-            "",
-            "## Latest instruction",
-            latest_message,
-        ]
-    )
-    return Invocation(shape="resumed", prompt="\n".join(blocks))
-
-
-==========
+        finished = bool(loaded_steps) and loaded_steps[-1].name == "complete"
+        return ManifestState(complete=finished, steps=loaded_steps)
 
 
 
+====
 
-"""Shift pipeline: SQL pre-filter, prompt build, single Claude call, atomic state update."""
+
+
+"""Resume-vs-fresh decision logic for crash recovery.
+
+The 30-minute threshold is ~1/16 of an 8-hour shift cycle: a resume inside this
+window is still operating on the same shift's working set; anything older is
+treated as a stale partial that should be re-started from scratch with whatever
+findings the manifest already captured injected as a summary.
+"""
 
 from __future__ import annotations
 
-import json
-import logging
-import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
+from datetime import datetime, timedelta
+from typing import Literal
 
-from .client import ClaudeClient, Message
-from .invocation import rich
-from .scratchpad import Scratchpad, ScratchpadEntry
-from .state import HOT_STATE_BYTE_BUDGET, MAX_RECENT_HASHES, HotState
-from .warm import WarmStore
+from .manifest import ManifestState
 
-UTC = timezone.utc
+# TODO: Name the staleness threshold as a module-level constant
+# STALE_RESUME_THRESHOLD_MINUTES = 30. The number is not arbitrary — it's about
+# one-sixteenth of an 8-hour shift; resumes within this window are still on the
+# same shift's working set. Document the rationale in a comment.
+# Roughly 1/16 of an 8-hour shift window so resumes stay within the active working set.
+STALE_RESUME_THRESHOLD_MINUTES = 30
 
-log = logging.getLogger(__name__)
-
-JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
+Decision = Literal["resume", "fresh"]
 
 
-@dataclass(frozen=True)
-class ShiftResult:
-    shift_id: str
-    new_defect_count: int
-    summary: str
-
-
-def gather_new_defects(
-    warm: WarmStore, since_ts: str, limit: int = 50
-) -> list[dict[str, Any]]:
-    # TODO: Return WarmStore.defects_since(since_ts, limit=limit) — nothing more.
-    # This must be a pure pass-through to SQL. No Python-side filtering of
-    # severity, component, or time. The test scans this function's source with
-    # AST and rejects any `if` / `filter` / `[x for x in ... if ...]` you add.
-    return warm.defects_since(since_ts, limit=limit)
-
-
-def build_rich_prompt(
-    role: str, hot_state: HotState, new_defects: Sequence[Mapping[str, Any]]
-) -> str:
-    # TODO: Build a rich invocation and return its rendered prompt string.
-    return rich(role=role, hot_state=hot_state, new_defects=new_defects).prompt
-
-
-def _parse_hot_state_update(response_text: str) -> dict[str, Any] | None:
-    match = JSON_FENCE_RE.search(response_text)
-    if not match:
-        return None
-    try:
-        parsed = json.loads(match.group(1))
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _short_summary_from_response(response_text: str, shift_id: str) -> str:
-    for line in response_text.splitlines():
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and not stripped.startswith("```"):
-            return stripped[:200]
-    return f"Shift {shift_id}: no summary extracted."
-
-
-def _new_hashes(new_defects: Sequence[Mapping[str, Any]], prior: Sequence[str]) -> list[str]:
-    incoming = [d["id"] for d in new_defects]
-    merged: list[str] = []
-    for h in incoming + list(prior):
-        if h not in merged:
-            merged.append(h)
-        if len(merged) >= MAX_RECENT_HASHES:
-            break
-    return merged
-
-
-def _trim_to_budget(state: HotState) -> HotState:
-    if len(state.to_json_bytes()) <= HOT_STATE_BYTE_BUDGET:
-        return state
-    alerts = list(state.active_alerts)
-    while alerts and len(state.to_json_bytes()) > HOT_STATE_BYTE_BUDGET:
-        alerts.pop()
-        state = state.model_copy(update={"active_alerts": alerts})
-    return state
-
-
-def run_shift(
-    shift_id: str,
-    client: ClaudeClient,
-    warm: WarmStore,
-    hot_state_path: Path,
-    scratchpad_path: Path,
-    since_ts: str,
-    role: str = "quality engineer",
-) -> ShiftResult:
-    # TODO: One shift = exactly one Claude call. Walk the pipeline end to end:
+def decide(state: ManifestState, now: datetime) -> Decision:
+    # TODO: Return "resume" or "fresh" based on three cases.
     #
-    #   1. Read the prior HotState from hot_state_path.
-    #   2. Pull new defects via gather_new_defects (SQL side, no Python filter).
-    #   3. Build the rich prompt with build_rich_prompt(role, hot_state, new_defects).
-    #   4. Call client.complete([Message(role="user", content=prompt)]) exactly once.
-    #   5. Parse the response's JSON fence (use _parse_hot_state_update) for an
-    #      updated current_shift_summary, active_alerts, and threshold_statuses.
-    #      Fall back to the prior values when a field is missing.
-    #   6. Build the updated HotState (use _new_hashes for the hash list, then
-    #      _trim_to_budget to honor the 5_120-byte ceiling).
-    #   7. Write the updated HotState atomically to hot_state_path.
-    #   8. Append one ScratchpadEntry to scratchpad_path summarising this shift
-    #      (hypothesis_id=f"shift-{shift_id}", evidence + conclusion derived
-    #      from the response, ts=datetime.now(UTC)).
-    #   9. Return ShiftResult(shift_id, new_defect_count, summary).
-    prior_state = HotState.from_path(hot_state_path)
-    defects = gather_new_defects(warm, since_ts)
-    rendered_prompt = build_rich_prompt(role=role, hot_state=prior_state, new_defects=defects)
+    #   1. If the manifest has no steps at all, return "fresh".
+    #      (An empty manifest is a special case that is easy to forget alongside
+    #       the complete-vs-incomplete path.)
+    #   2. If the manifest is complete (last step name == "complete"), return "fresh".
+    #   3. Otherwise the manifest is incomplete. Compare `now` to the last step's
+    #      `ts`: if the gap is <= STALE_RESUME_THRESHOLD_MINUTES, return "resume";
+    #      otherwise return "fresh".
+    #
+    # Boundary note: at exactly 30 minutes, "resume" wins. Use `<=`, not `<`.
+    if not state.steps:
+        return "fresh"
+    if state.complete:
+        return "fresh"
 
-    reply = client.complete([Message(role="user", content=rendered_prompt)])
-    update_data = _parse_hot_state_update(reply.content) or {}
-
-    raw_summary = update_data.get("current_shift_summary")
-    shift_summary = (
-        raw_summary
-        if isinstance(raw_summary, str) and raw_summary.strip()
-        else _short_summary_from_response(reply.content, shift_id)
-    )
-
-    raw_alerts = update_data.get("active_alerts")
-    next_alerts = (
-        [str(item) for item in raw_alerts]
-        if isinstance(raw_alerts, list)
-        else list(prior_state.active_alerts)
-    )
-
-    raw_statuses = update_data.get("threshold_statuses")
-    next_statuses = (
-        {str(k): str(v) for k, v in raw_statuses.items()}
-        if isinstance(raw_statuses, dict)
-        else dict(prior_state.threshold_statuses)
-    )
-
-    candidate_state = HotState(
-        recent_defect_hashes=_new_hashes(defects, prior_state.recent_defect_hashes),
-        current_shift_summary=shift_summary,
-        active_alerts=next_alerts,
-        threshold_statuses=next_statuses,
-    )
-    bounded_state = _trim_to_budget(candidate_state)
-    bounded_state.write_atomic(hot_state_path)
-
-    entry = ScratchpadEntry(
-        hypothesis_id=f"shift-{shift_id}",
-        evidence=f"Evaluated {len(defects)} defects since {since_ts} for shift {shift_id}.",
-        conclusion=shift_summary,
-        ts=datetime.now(UTC),
-    )
-    Scratchpad(scratchpad_path).append(entry)
-
-    return ShiftResult(
-        shift_id=shift_id,
-        new_defect_count=len(defects),
-        summary=shift_summary,
-    )
+    tail_step = state.steps[-1]
+    age = now - tail_step.ts
+    if age <= timedelta(minutes=STALE_RESUME_THRESHOLD_MINUTES):
+        return "resume"
+    return "fresh"
 
