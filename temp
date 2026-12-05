@@ -48,9 +48,9 @@ If the PR description already answers these questions, note the context and move
 
 ## Phase 3 — Bundling: interacting vs. independent findings
 
-- **Heuristic:** If fixing finding A modifies the same lines or control flow that finding B depends on, treat them as interacting; otherwise treat them as independent.
-- **Interacting findings:** Combine overlapping defects into a single comprehensive finding so the author sees the full context and ordering constraints in one place.
-- **Independent findings:** Emit unrelated issues as separate, sequential items so each problem can be addressed and verified cleanly on its own.
+- **Heuristic:** If fixing finding A changes the code that finding B references, they are interacting; otherwise they are independent.
+- **Interacting findings (bundle):** Bundle overlapping or dependent issues into ONE detailed finding so the author sees the full context and ordering constraints together.
+- **Independent findings (sequential):** Report unrelated issues in separate functions, files, or code paths as discrete items sequentially so each can be fixed independently.
 
 ## Phase 4 — Output format
 
@@ -66,9 +66,9 @@ Severity is `bug` | `security` | `convention` | `breaking`. End with a one-line 
 
 ## Examples
 
-### Example 1 — Independent findings
+### Example 1 — Independent findings (sequential)
 
-**Diff:**
+**Input:**
 ```diff
 +export async function fetchCustomer(id: string) {
 +  const row = await db.query("SELECT * FROM customers WHERE id = $1", [id]);
@@ -80,17 +80,17 @@ Severity is `bug` | `security` | `convention` | `breaking`. End with a one-line 
 **Output:**
 ```
 [convention] src/api/customers/get.ts:2
-finding: Handler executes `db.query` directly instead of calling a repository function in `src/db/`.
-fix: Move the query into `customersRepo.findById(id)` under `src/db/customers.ts` and call that helper from the handler.
+finding: Handler calls `db.query` directly instead of using a repository module under `src/db/`.
+fix: Replace the direct query with a repository lookup in `src/db/customers.ts`.
 [convention] src/api/customers/get.ts:3
-finding: Handler returns a raw `{ status: 404 }` response object instead of throwing `ApiError`.
-fix: Throw `new ApiError(404, "NOT_FOUND", \`Customer ${id} not found\`)` so the error middleware formats the response.
+finding: Handler returns a raw `{ status: 404 }` object instead of throwing `ApiError`.
+fix: Throw `new ApiError(404, "NOT_FOUND", \`Customer ${id} not found\`)` so error middleware handles it consistently.
 verdict: request-changes
 ```
 
-### Example 2 — Interacting findings
+### Example 2 — Interacting findings (bundle)
 
-**Diff:**
+**Input:**
 ```diff
 +export async function cancelSubscription(subId: string) {
 +  const sub = subscriptionsRepo.findById(subId);
@@ -103,8 +103,8 @@ verdict: request-changes
 **Output:**
 ```
 [bug] src/api/subscriptions/cancel.ts:2-4
-finding: Three interacting issues affect this cancellation flow—`findById` and `markCanceled` are missing `await`, and the external billing halt and database update are not coordinated inside `withTransaction` in safe execution order.
-fix: Wrap the operation in `await withTransaction(async (tx) => { ... })`, await each repository call, and halt recurring billing via `billingGateway.haltRecurring` before marking the subscription canceled in the database.
+finding: Bundle of three interacting issues on the same path: `findById` and `markCanceled` are not awaited, and `billingGateway.haltRecurring` and DB state updates are not wrapped in `withTransaction` in safe order.
+fix: Wrap the flow in `await withTransaction(async (tx) => { ... })`, await each call, and halt recurring billing before marking the subscription canceled.
 verdict: request-changes
 ```
 
