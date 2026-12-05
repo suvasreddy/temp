@@ -1,126 +1,51 @@
-"""Incremental crash-recovery manifest backed by JSON lines + fsync."""
+"""Layer 3 fork: copy hot state into an isolated working directory per hypothesis.
 
-from __future__ import annotations
-
-import os
-from datetime import datetime
-from pathlib import Path
-from typing import Any, Literal
-
-from pydantic import BaseModel, ConfigDict
-
-InvocationShape = Literal["thin", "rich", "resumed"]
-
-
-class Step(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    step_id: str
-    name: str
-    ts: datetime
-    invocation_shape: InvocationShape
-    payload: dict[str, Any]
-
-
-class ManifestState(BaseModel):
-    complete: bool
-    steps: list[Step]
-
-
-class Manifest:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-
-    def append_step(self, step: Step) -> None:
-        # TODO: Append a single JSON line for `step` and make it durable.
-        #
-        #   1. Make sure self.path.parent exists.
-        #   2. Open the file in binary append mode: open(self.path, "ab").
-        #      Text mode buffers the write through Python's text layer, so
-        #      `flush()` + `os.fsync()` won't actually guarantee bytes hit disk.
-        #      Use binary append ("ab") for fsync semantics.
-        #   3. Encode `step.model_dump_json() + "\n"` as UTF-8 and write it.
-        #   4. Flush and fsync the file descriptor *before* returning, so a
-        #      crash one nanosecond after this call still leaves the line on disk.
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        record_bytes = (step.model_dump_json() + "\n").encode("utf-8")
-        with open(self.path, "ab") as fp:
-            fp.write(record_bytes)
-            fp.flush()
-            os.fsync(fp.fileno())
-
-    @classmethod
-    def load(cls, path: Path) -> ManifestState:
-        # TODO: Read the manifest at `path`.
-        #
-        #   - If the file does not exist, return ManifestState(complete=False, steps=[]).
-        #   - Otherwise, parse each non-empty line as a Step (Step.model_validate_json).
-        #   - `complete` is True iff there is at least one step AND the last
-        #     step's name == "complete". (An empty manifest is *not* complete.)
-        if not path.exists():
-            return ManifestState(complete=False, steps=[])
-
-        loaded_steps: list[Step] = []
-        with open(path, "rb") as fp:
-            for raw in fp:
-                text = raw.decode("utf-8").strip()
-                if text:
-                    loaded_steps.append(Step.model_validate_json(text))
-
-        finished = bool(loaded_steps) and loaded_steps[-1].name == "complete"
-        return ManifestState(complete=finished, steps=loaded_steps)
-
-
-
-====
-
-
-
-"""Resume-vs-fresh decision logic for crash recovery.
-
-The 30-minute threshold is ~1/16 of an 8-hour shift cycle: a resume inside this
-window is still operating on the same shift's working set; anything older is
-treated as a stale partial that should be re-started from scratch with whatever
-findings the manifest already captured injected as a summary.
+`fork_session` here is the application-side framing: the SDK / CLI primitive lives at
+Layer 2; here we reproduce the *semantics* (shared baseline, isolated scratchpads,
+no cross-contamination) using state-file copies.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from typing import Literal
+import shutil
+from collections.abc import Iterable
+from pathlib import Path
 
-from .manifest import ManifestState
-
-# TODO: Name the staleness threshold as a module-level constant
-# STALE_RESUME_THRESHOLD_MINUTES = 30. The number is not arbitrary — it's about
-# one-sixteenth of an 8-hour shift; resumes within this window are still on the
-# same shift's working set. Document the rationale in a comment.
-# Roughly 1/16 of an 8-hour shift window so resumes stay within the active working set.
-STALE_RESUME_THRESHOLD_MINUTES = 30
-
-Decision = Literal["resume", "fresh"]
+from .scratchpad import Scratchpad
 
 
-def decide(state: ManifestState, now: datetime) -> Decision:
-    # TODO: Return "resume" or "fresh" based on three cases.
+def fork_for_hypothesis(
+    base_hot_state_path: Path,
+    hypothesis_id: str,
+    forks_root: Path,
+) -> Path:
+    # TODO: Create a per-hypothesis working directory at `forks_root / hypothesis_id`
+    # and copy the base hot state into it.
     #
-    #   1. If the manifest has no steps at all, return "fresh".
-    #      (An empty manifest is a special case that is easy to forget alongside
-    #       the complete-vs-incomplete path.)
-    #   2. If the manifest is complete (last step name == "complete"), return "fresh".
-    #   3. Otherwise the manifest is incomplete. Compare `now` to the last step's
-    #      `ts`: if the gap is <= STALE_RESUME_THRESHOLD_MINUTES, return "resume";
-    #      otherwise return "fresh".
+    #   1. Make the directory exist (parents=True, exist_ok=True).
+    #   2. Use shutil.copyfile to copy `base_hot_state_path` to
+    #      `<fork_dir>/hot_state.json`. The base file's bytes must remain
+    #      untouched after this call (this is what "shared baseline" means).
+    #   3. Return the fork directory path.
+    workspace_dir = forks_root / hypothesis_id
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    destination_state = workspace_dir / "hot_state.json"
+    shutil.copyfile(base_hot_state_path, destination_state)
+    return workspace_dir
+
+
+def merge_findings(scratchpad_paths: Iterable[Path], main_scratchpad: Path) -> None:
+    # TODO: Append every entry from each fork's scratchpad into the main scratchpad.
     #
-    # Boundary note: at exactly 30 minutes, "resume" wins. Use `<=`, not `<`.
-    if not state.steps:
-        return "fresh"
-    if state.complete:
-        return "fresh"
-
-    tail_step = state.steps[-1]
-    age = now - tail_step.ts
-    if age <= timedelta(minutes=STALE_RESUME_THRESHOLD_MINUTES):
-        return "resume"
-    return "fresh"
-
+    # Important: route every appended entry through `Scratchpad(main_scratchpad).append(entry)`.
+    # Do not open the main file with raw `open(..., "a")` to "speed it up" — that
+    # bypasses the fsync semantics inside Scratchpad.append and silently weakens
+    # durability. Use the same append path the rest of the system uses.
+    #
+    # Skip fork paths that don't exist (a fork may not have produced any findings).
+    target_pad = Scratchpad(main_scratchpad)
+    for fork_pad_path in scratchpad_paths:
+        if not fork_pad_path.exists():
+            continue
+        for item in Scratchpad(fork_pad_path).read():
+            target_pad.append(item)
