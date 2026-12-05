@@ -1,121 +1,4 @@
 ---
-description: Run a read-only team PR review against repository conventions and standards
-argument-hint: "<pr-number | diff-range | file-path>"
-allowed-tools:
-  - Read
-  - Grep
-  - Glob
-  - Bash(git diff:*)
-  - Bash(git log:*)
-  - Bash(git show:*)
-  - Bash(git status:*)
-  - Bash(gh pr diff:*)
-  - Bash(gh pr view:*)
-  - Bash(gh pr checks:*)
----
-
-# /review — team PR review
-
-You are reviewing the diff identified by `$ARGUMENTS` against this repository's conventions. Apply the path-scoped rules in `.claude/rules/` (they auto-load based on the files touched) and the shared standards in `.claude/standards/`.
-
-## Phase 1 — Interview pattern
-
-Ask clarifying questions before reporting findings whenever author intent is ambiguous so you do not commit to a false-positive review:
-
-- **Dependency changes (`package.json` or `pyproject.toml`):** Ask what capability this dependency adds that existing packages do not cover.
-- **Public API shape or database schema changes:** Ask which consumers read this contract and whether existing callers could break.
-- **Refactors without test changes:** Ask whether existing tests already cover the behavior or if new tests should be added here.
-- **Multi-surface diffs (`src/api/`, `src/components/`, `src/db/`):** Ask whether this is one cohesive change or multiple changes that should be split.
-
-## Phase 2 — Review criteria
-
-### Must report
-
-- **Bugs:** Logic errors, missing `await`, race conditions, null dereferences, or off-by-one mistakes.
-- **Security:** Raw SQL with user input, missing auth checks, hardcoded secrets, `dangerouslySetInnerHTML`, or overly broad CORS.
-- **Convention violations:** Rules from `.claude/rules/` or `.claude/standards/`, such as returning `{ status: 404 }` instead of throwing `ApiError`, querying DB pools directly in handlers, or using snapshots / `setTimeout` in tests.
-- **Breaking changes:** Unannounced removals or incompatible changes to public interfaces, endpoints, or payloads.
-- **Migration safety:** Adding `NOT NULL` without a default to a non-empty table or unsafe schema locks.
-
-### Skip
-
-- **Formatting:** Minor formatting handled by Prettier.
-- **Naming bikeshed:** Renaming identifiers when the current name is already clear and accurate.
-- **Personal style:** Preferences not captured in `.claude/rules/` or `.claude/standards/`.
-- **Tracked TODOs:** TODOs that already reference a tracked ticket or issue.
-
-## Phase 3 — Bundling: interacting vs. independent findings
-
-- **Heuristic:** If fixing finding A changes the code that finding B references, they are interacting; otherwise they are independent.
-- **Interacting issues (bundle):** Bundle overlapping or dependent issues into ONE detailed finding with full context and ordering details.
-- **Independent issues (sequential):** Report unrelated issues in separate functions, files, or code paths sequentially as discrete items.
-
-## Phase 4 — Output format
-
-For each finding, produce:
-
-```
-[severity] path/to/file.ts:line
-finding: <one-sentence description>
-fix: <one-sentence recommendation>
-```
-
-Severity is `bug` | `security` | `convention` | `breaking`. End with a one-line verdict: `approve`, `comment`, or `request-changes`.
-
-## Examples
-
-### Example 1 — Independent issues (sequential)
-
-**Input:**
-```diff
-+export async function fetchCustomer(id: string) {
-+  const row = await db.query("SELECT * FROM customers WHERE id = $1", [id]);
-+  if (!row) return { status: 404, body: { message: "Missing" } };
-+  return { status: 200, body: row };
-+}
-```
-
-**Output:**
-```
-[convention] src/api/customers/get.ts:2
-finding: Handler calls `db.query` directly instead of delegating to a repository module in `src/db/`.
-fix: Replace the direct query with a repository lookup from `src/db/customers.ts`.
-[convention] src/api/customers/get.ts:3
-finding: Handler returns a `{ status: 404 }` object instead of throwing `ApiError`.
-fix: Throw `new ApiError(404, "NOT_FOUND", \`Customer ${id} not found\`)` instead of returning a status object.
-verdict: request-changes
-```
-
-### Example 2 — Interacting issues (bundle)
-
-**Input:**
-```diff
-+export async function cancelSubscription(subId: string) {
-+  const sub = subscriptionsRepo.findById(subId);
-+  subscriptionsRepo.markCanceled(subId);
-+  billingGateway.haltRecurring(sub.gatewayId);
-+  return { status: 200, body: { canceled: true } };
-+}
-```
-
-**Output:**
-```
-[bug] src/api/subscriptions/cancel.ts:2-4
-finding: Bundle of three interacting issues on the same path: `findById` and `markCanceled` are not awaited, and the billing halt and DB state change are not wrapped in `withTransaction` in safe order.
-fix: Wrap the flow in `await withTransaction(async (tx) => { ... })`, await each call, and halt recurring billing before marking the subscription canceled.
-verdict: request-changes
-```
-
-## Notes
-
-- This command is project-scoped (`.claude/commands/review.md`) so everyone on the team gets the same review. Personal overrides can live in `~/.claude/commands/review-strict.md` without affecting teammates.
-- Because `allowed-tools` is read-only, ask the author to run commands or edit files rather than attempting writes in the review session.
-
-
---------
-
-
----
 name: deploy-check
 description: Run read-only pre-deployment checks in a forked sub-agent and return a pass or fail summary
 context: fork
@@ -146,7 +29,7 @@ Running in a forked context keeps verbose intermediate output **out of the main 
 
 ## Checks
 
-Run all three checks. Each check produces a pass or fail verdict; if any check fails, the overall summary is **fail**.
+Run all three checks. Each check produces a pass-or-fail verdict; if any check fails, the overall summary is **fail**.
 
 ### Check 1: Uncommitted changes
 
@@ -188,7 +71,7 @@ Do not include the raw `git status`, raw diff hunks, or full check logs in the r
 
 ## Personalization
 
-This skill is project-scoped under `.claude/skills/deploy-check/` so every teammate gets the same checks. If you want a stricter personal variant — for example, failing when a diff exceeds 500 lines without a detailed PR description — create a separate skill at `~/.claude/skills/deploy-check-strict/` with its own name; it stays local and will not affect teammates.
+This skill is project-scoped under `.claude/skills/deploy-check/` so every teammate runs the exact same checks. If you want a stricter personal variant — for example, failing when a diff exceeds 500 lines without a detailed PR description — create a separate skill at `~/.claude/skills/deploy-check-strict/` with its own name; it stays local and will not affect teammates.
 
 ## What this skill deliberately does not do
 
