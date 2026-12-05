@@ -1,4 +1,3 @@
-grep -rnE "model\s*=|claude-" "Build a Claims Intake Agent with a stop_reason-Driven Loop" "Engineer a Long-Conversation Context Strategy for a Retail Support Copilot/04-assemble-and-locate/solution" "Build a Multi-Shift Quality Monitoring System with Claude Orchestration/04-fork-scratchpad/solution"
-
-
-python3 -c "import platform, sys; print('OS:', platform.platform()); print('Python:', sys.version.split()[0])"
+python -m shift_monitor run-shift --shift C --since 2026-04-01T00:00:00Z \
+  --warm-db data/warm.sqlite \
+  --recorded-response fixtures/recorded_responses/shift_C_2026-04-30.json
