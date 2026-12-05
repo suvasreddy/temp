@@ -1,6 +1,123 @@
 ---
+description: Run a read-only team PR review against repository conventions and standards
+argument-hint: "<pr-number | diff-range | file-path>"
+allowed-tools:
+  - Read
+  - Grep
+  - Glob
+  - Bash(git diff:*)
+  - Bash(git log:*)
+  - Bash(git show:*)
+  - Bash(git status:*)
+  - Bash(gh pr diff:*)
+  - Bash(gh pr view:*)
+  - Bash(gh pr checks:*)
+---
+
+# /review — team PR review
+
+You are reviewing the diff identified by `$ARGUMENTS` against this repository's conventions. Apply the path-scoped rules in `.claude/rules/` (they auto-load based on the files touched) and the shared standards in `.claude/standards/`.
+
+## Phase 1 — Interview pattern
+
+Ask clarifying questions before reporting findings whenever author intent is ambiguous so you do not commit to a false-positive review:
+
+- **Dependency changes (`package.json` or `pyproject.toml`):** Ask what capability this dependency adds that existing packages do not cover.
+- **Public API shape or database schema changes:** Ask which consumers read this contract and whether existing callers could break.
+- **Refactors without test changes:** Ask whether existing tests already cover the behavior or if new tests should be added here.
+- **Multi-surface diffs (`src/api/`, `src/components/`, `src/db/`):** Ask whether this is one cohesive change or multiple changes that should be split.
+
+## Phase 2 — Review criteria
+
+### Must report
+
+- **Bugs:** Logic errors, missing `await`, race conditions, null dereferences, or off-by-one mistakes.
+- **Security:** Raw SQL with user input, missing auth checks, hardcoded secrets, `dangerouslySetInnerHTML`, or overly broad CORS.
+- **Convention violations:** Rules from `.claude/rules/` or `.claude/standards/`, such as returning `{ status: 404 }` instead of throwing `ApiError`, querying DB pools directly in handlers, or using snapshots / `setTimeout` in tests.
+- **Breaking changes:** Unannounced removals or incompatible changes to public interfaces, endpoints, or payloads.
+- **Migration safety:** Adding `NOT NULL` without a default to a non-empty table or unsafe schema locks.
+
+### Skip
+
+- **Formatting:** Minor formatting handled by Prettier.
+- **Naming bikeshed:** Renaming identifiers when the current name is already clear and accurate.
+- **Personal style:** Preferences not captured in `.claude/rules/` or `.claude/standards/`.
+- **Tracked TODOs:** TODOs that already reference a tracked ticket or issue.
+
+## Phase 3 — Bundling: interacting vs. independent findings
+
+- **Heuristic:** If fixing finding A changes the code that finding B references, they are interacting; otherwise they are independent.
+- **Interacting issues (bundle):** Bundle overlapping or dependent issues into ONE detailed finding with full context and ordering details.
+- **Independent issues (sequential):** Report unrelated issues in separate functions, files, or code paths sequentially as discrete items.
+
+## Phase 4 — Output format
+
+For each finding, produce:
+
+```
+[severity] path/to/file.ts:line
+finding: <one-sentence description>
+fix: <one-sentence recommendation>
+```
+
+Severity is `bug` | `security` | `convention` | `breaking`. End with a one-line verdict: `approve`, `comment`, or `request-changes`.
+
+## Examples
+
+### Example 1 — Independent issues (sequential)
+
+**Input:**
+```diff
++export async function fetchCustomer(id: string) {
++  const row = await db.query("SELECT * FROM customers WHERE id = $1", [id]);
++  if (!row) return { status: 404, body: { message: "Missing" } };
++  return { status: 200, body: row };
++}
+```
+
+**Output:**
+```
+[convention] src/api/customers/get.ts:2
+finding: Handler calls `db.query` directly instead of delegating to a repository module in `src/db/`.
+fix: Replace the direct query with a repository lookup from `src/db/customers.ts`.
+[convention] src/api/customers/get.ts:3
+finding: Handler returns a `{ status: 404 }` object instead of throwing `ApiError`.
+fix: Throw `new ApiError(404, "NOT_FOUND", \`Customer ${id} not found\`)` instead of returning a status object.
+verdict: request-changes
+```
+
+### Example 2 — Interacting issues (bundle)
+
+**Input:**
+```diff
++export async function cancelSubscription(subId: string) {
++  const sub = subscriptionsRepo.findById(subId);
++  subscriptionsRepo.markCanceled(subId);
++  billingGateway.haltRecurring(sub.gatewayId);
++  return { status: 200, body: { canceled: true } };
++}
+```
+
+**Output:**
+```
+[bug] src/api/subscriptions/cancel.ts:2-4
+finding: Bundle of three interacting issues on the same path: `findById` and `markCanceled` are not awaited, and the billing halt and DB state change are not wrapped in `withTransaction` in safe order.
+fix: Wrap the flow in `await withTransaction(async (tx) => { ... })`, await each call, and halt recurring billing before marking the subscription canceled.
+verdict: request-changes
+```
+
+## Notes
+
+- This command is project-scoped (`.claude/commands/review.md`) so everyone on the team gets the same review. Personal overrides can live in `~/.claude/commands/review-strict.md` without affecting teammates.
+- Because `allowed-tools` is read-only, ask the author to run commands or edit files rather than attempting writes in the review session.
+
+
+--------
+
+
+---
 name: deploy-check
-description: Execute read-only pre-deployment checks inside a forked sub-agent and return a concise pass or fail verdict
+description: Run read-only pre-deployment checks in a forked sub-agent and return a pass or fail summary
 context: fork
 argument-hint: "<target-branch: defaults to main>"
 allowed-tools:
@@ -21,33 +138,33 @@ Runs the team's pre-deployment validation checklist against the current working 
 
 ## Why this is a skill (not a CLAUDE.md addition)
 
-`/deploy-check` is **on-demand, forked, and task-specific**: developers only invoke it right before shipping, and its file scans and diff inspections generate noisy intermediate traces that become irrelevant once the final verdict is known. Conversely, **always-loaded, universal** conventions (such as co-located tests or `ApiError` handling) belong in `CLAUDE.md` because every session relies on them. Rule of thumb: on-demand, forked, task-specific → skill; always-loaded, universal → `CLAUDE.md`.
+`/deploy-check` is **on-demand, forked, and task-specific**: you only run it right before shipping, and its file scans and diff inspections produce verbose intermediate output that has no value once the summary is known. **Always-loaded, universal** rules (like co-located tests or throwing `ApiError`) belong in `CLAUDE.md` so every session has them. Rule of thumb: on-demand, forked, task-specific → skill; always-loaded, universal → `CLAUDE.md`.
 
 ## Why `context: fork`
 
-Running with `context: fork` keeps verbose intermediate output **out of the main session** so directory listings, raw diffs, and command traces never clutter the primary conversation context once the pass/fail summary is returned. At the skill-invocation layer, `context: fork` mirrors the **Branching-Reality** pattern (similar to session-level `fork_session`): establish a shared baseline, branch into an isolated exploration whose working chatter stays contained, and return only the distilled verdict to the parent thread.
+Running in a forked context keeps verbose intermediate output **out of the main session** so working-tree scans, diff inspections, and enumeration traces never pollute the main conversation once the summary returns. Conceptually, `context: fork` operates at the skill-invocation layer like the **Branching-Reality** pattern (similar to session-level `fork_session`): start from a shared baseline, branch into an isolated exploration whose intermediate output stays contained, and return only the final summary to the parent session.
 
 ## Checks
 
-Run all three. Each check produces a pass-or-fail verdict; if any fails, the overall summary is **fail**.
+Run all three checks. Each check produces a pass or fail verdict; if any check fails, the overall summary is **fail**.
 
-### 1. Uncommitted changes
+### Check 1: Uncommitted changes
 
-- **Detect:** Run `git status --porcelain` to inspect tracked modifications, staged changes, and untracked files.
-- **Pass:** Command outputs nothing, confirming a completely clean working tree.
-- **Fail:** Any modified, staged, or untracked path appears; include up to the first 10 paths in the summary detail so the author can commit or stash them.
+- **Detect:** Run `git status --porcelain` to check for modified, staged, or untracked files.
+- **Pass:** `git status --porcelain` returns empty output with no working-tree changes.
+- **Fail:** Any path appears in `git status --porcelain`; surface the first 10 paths in the summary detail so the author can commit or stash them.
 
-### 2. Migrations up-to-date with code
+### Check 2: Migrations up-to-date with code
 
-- **Detect:** Compare `git diff <target>..HEAD --name-only` and `grep -R "from \"src/db/" src/api/` against files in `src/db/migrations/*.sql` to verify every newly introduced repository module or schema type change has a corresponding migration file in the branch.
-- **Pass:** All new database repository imports and `src/db/types.ts` edits are accompanied by a migration in `src/db/migrations/`.
-- **Fail:** Repository code or types changed without a matching migration file; surface the unbacked module or file path in the summary detail.
+- **Detect:** Inspect `git diff <target>..HEAD --name-only` and repository imports under `src/api/` against migration files in `src/db/migrations/` when new repository modules or `src/db/types.ts` changes are introduced.
+- **Pass:** Every new repository module or database type change on the branch has a corresponding migration in `src/db/migrations/`.
+- **Fail:** New repository usage or schema type changes lack a backing migration; report the missing migration or unbacked reference in the summary detail.
 
-### 3. CI checks green on the open PR
+### Check 3: CI checks green on the open PR
 
-- **Detect:** Query `gh pr view --json number,state,statusCheckRollup` for the current branch's open pull request (skip if no PR exists).
-- **Pass:** Every required check in `statusCheckRollup` reports `SUCCESS`.
-- **Fail:** Any required check reports `FAILURE`, `CANCELLED`, or `PENDING`; list the failing or incomplete check names in the summary detail.
+- **Detect:** Run `gh pr view --json number,state,statusCheckRollup` for the current branch and inspect required check statuses.
+- **Pass:** All required checks in `statusCheckRollup` report `SUCCESS` (or no PR is open).
+- **Fail:** Any required check reports `FAILURE`, `CANCELLED`, or `PENDING`; report the failing check names in the summary detail.
 
 ## Output format
 
@@ -56,8 +173,14 @@ Return exactly this shape to the main session:
 ```
 verdict: pass | fail
 checks:
-- name: <check-name>
+- name: uncommitted-changes
     status: pass | fail
+    detail: <one line or empty>
+- name: migrations
+    status: pass | fail
+    detail: <one line or empty>
+- name: ci
+    status: pass | fail | skipped
     detail: <one line or empty>
 ```
 
@@ -65,7 +188,7 @@ Do not include the raw `git status`, raw diff hunks, or full check logs in the r
 
 ## Personalization
 
-This skill is project-scoped under `.claude/skills/deploy-check/` so every teammate runs the exact same release checks. If you want a stricter personal variant—for example, failing when a diff exceeds 500 lines without a detailed PR description—create a separate skill at `~/.claude/skills/deploy-check-strict/` with its own name; it stays local to your machine and will not affect teammates.
+This skill is project-scoped under `.claude/skills/deploy-check/` so every teammate gets the same checks. If you want a stricter personal variant — for example, failing when a diff exceeds 500 lines without a detailed PR description — create a separate skill at `~/.claude/skills/deploy-check-strict/` with its own name; it stays local and will not affect teammates.
 
 ## What this skill deliberately does not do
 
