@@ -1,193 +1,137 @@
-"""Two-pass extraction pipeline: classify, then extract.
+"""System prompts, normalization rules, and few-shot examples.
 
-The classification pass uses ``tool_choice={"type":"tool","name":...}`` — the
-model is forced to call the classifier and cannot return free text. The
-extraction pass uses ``tool_choice={"type":"any"}`` against a small set of
-doc-type-specific tools (a primary extractor plus a ``flag_for_review`` escape
-hatch). ``"any"`` rather than ``"auto"`` because ``"auto"`` would permit a
-conversational text fallback; ``"any"`` guarantees a ``tool_use`` block.
+The prompts in this module teach the extractor *how* to handle the cases the
+schema alone cannot enforce: when to return null instead of fabricating, how to
+normalize informal numerics, and how to record arithmetic discrepancies
+verbatim rather than silently correcting them.
 
-This is a broad-then-pinpoint pattern: classify the document first, then drill
-into the doc-type-specific extractor with a fallback for unrecoverable cases.
+The single source of truth for normalization is :data:`NORMALIZATION_RULES`,
+which is interpolated into every extractor system prompt and is the canonical
+reference for the rules described in the module docstrings of
+:mod:`mortgage_extractor.schema` and :mod:`mortgage_extractor.models`.
 """
 from __future__ import annotations
 
-import logging
+from mortgage_extractor.models import DocumentType
 
-from anthropic.types import Message, ToolUseBlock
+NORMALIZATION_RULES = """\
+Normalization rules (canonical reference):
+- Square footage: convert area figures to an integer number of square feet (e.g. "about 2,400 sq ft" -> 2400).
+- Currency: strip currency symbols and commas and output a numeric value (e.g. "$485,000" -> 485000.0).
+- Percentage: convert percentage rates to decimal form (e.g. "6.5%" -> 0.065).
+"""
 
-from mortgage_extractor import prompts
-from mortgage_extractor.client import RecordingClient
-from mortgage_extractor.config import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
-from mortgage_extractor.errors import (
-    ExtractionError,
-    FlaggedForReviewError,
-    UnsupportedDocumentTypeError,
-)
-from mortgage_extractor.models import (
-    Classification,
-    DocumentType,
-    MortgageExtraction,
-)
-from mortgage_extractor.tools import (
-    ToolDefinition,
-    classify_document,
-    doc_type_extractor,
-    flag_for_review,
-)
+_CATEGORICAL_CRITERIA = """\
+1. Return null for any field not explicitly stated in the document. Do not infer, default, or fabricate.
+2. Separate regular base pay from variable compensation such as bonus, commission, and overtime; do not roll distinct pay lines into a single field unless the document explicitly combines them.
+3. When a categorical value falls outside the allowed enum options, set the enum field to "other" and write the specific explanation into the corresponding *_detail field.
+4. Emit numeric values as numbers (integers or floats) rather than quoted strings or formatted text.
+"""
 
-log = logging.getLogger(__name__)
+_FEW_SHOT_EXAMPLES = """\
+<example name="clean">
+<input>
+Paystub for Jordan Taylor. Regular base pay: $6,500.00/mo. Monthly bonus: $500.00. YTD bonus: $2,000.00. Overtime: $250.00/mo. Stated monthly total: $7,250.00.
+</input>
+<reasoning>
+Every income line item and the stated monthly total are explicitly given and match cleanly, so each field is populated directly without guessing.
+</reasoning>
+<output>
+{"income": {"base_monthly": 6500.0, "bonus_monthly": 500.0, "bonus_ytd": 2000.0, "overtime_monthly": 250.0, "stated_monthly_total": 7250.0}}
+</output>
+</example>
 
+<example name="missing">
+<input>
+Paystub for Casey Brooks. Base salary: $5,200.00 per month. No bonus this year.
+</input>
+<reasoning>
+bonus_ytd is null because the document says no bonus this year — fabricating a zero would imply zero earned, not zero reported, and unmentioned fields like bonus_monthly remain null.
+</reasoning>
+<output>
+{"income": {"base_monthly": 5200.0, "bonus_monthly": null, "bonus_ytd": null}}
+</output>
+</example>
 
-class Pipeline:
-    """Two-pass classifier + extractor over the Anthropic Messages API."""
+<example name="informal">
+<input>
+Appraisal summary for 742 Evergreen Terrace: single-family detached home, living area about 2,400 sq ft, estimated value $485,000, interest rate quoted at 6.5%.
+</input>
+<reasoning>
+Informal phrasing like "about 2,400 sq ft" normalizes to the integer 2400 rather than a string or rounded guess, while currency and percentage values follow the standard numeric normalization rules.
+</reasoning>
+<output>
+{"property": {"address": "742 Evergreen Terrace", "property_type": "single_family", "gross_living_area_sqft": 2400, "appraised_value": 485000.0}, "loan": {"interest_rate": 0.065}}
+</output>
+</example>
 
-    def __init__(
-        self,
-        *,
-        model: str = DEFAULT_MODEL,
-        client: RecordingClient | None = None,
-        max_tokens: int = DEFAULT_MAX_TOKENS,
-    ) -> None:
-        self.model = model
-        self.client = client or RecordingClient()
-        self.max_tokens = max_tokens
-
-    def run(self, document_text: str) -> MortgageExtraction:
-        """Classify, then extract. Short-circuit on DocumentType.OTHER."""
-        # TODO: Run the two-pass flow:
-        #   1. Call self.classify_document(document_text). Save the result.
-        #   2. If the classified document_type is DocumentType.OTHER, raise
-        #      UnsupportedDocumentTypeError with the classification's reason.
-        #      (The error class is already imported.)
-        #   3. Otherwise return self.extract(document_text, classification.document_type).
-        classified = self.classify_document(document_text)
-        if classified.document_type is DocumentType.OTHER:
-            raise UnsupportedDocumentTypeError(classified.reason)
-        return self.extract(document_text, classified.document_type)
-
-    def classify_document(self, document_text: str) -> Classification:
-        """Pass 1: forced classifier call.
-
-        Force the model to call the classifier tool exactly once via
-        ``tool_choice={"type": "tool", "name": <classifier name>}``. This pass
-        must produce a routing decision, not free text.
-        """
-        # TODO: Implement pass 1.
-        #   - Get the classifier tool definition by calling classify_document()
-        #     (the function imported from mortgage_extractor.tools).
-        #   - Call self.client.call(...) with these kwargs:
-        #       model=self.model,
-        #       max_tokens=self.max_tokens,
-        #       system=prompts.classifier_system_prompt(),
-        #       tools=[<the classifier tool definition>],
-        #       tool_choice={"type": "tool", "name": <the classifier's name>},
-        #       messages=[{"role": "user", "content": document_text}],
-        #   - Pass the response to _single_tool_use_block(..., expected_name=<classifier name>).
-        #   - Return Classification.model_validate(block.input).
-        tool_def = classify_document()
-        tool_name = tool_def["name"]
-        msg = self.client.call(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=prompts.classifier_system_prompt(),
-            tools=[tool_def],
-            tool_choice={"type": "tool", "name": tool_name},
-            messages=[{"role": "user", "content": document_text}],
-        )
-        tool_block = _single_tool_use_block(msg, expected_name=tool_name)
-        return Classification.model_validate(tool_block.input)
-
-    def extract(
-        self,
-        document_text: str,
-        doc_type: DocumentType,
-    ) -> MortgageExtraction:
-        """Pass 2: tool_choice="any" extraction.
-
-        Register the doc-type-specific extractor alongside ``flag_for_review``
-        and let the model choose. ``"any"`` is what makes that choice
-        meaningful — with a single tool registered, the API would behave the
-        same as forced.
-        """
-        # TODO: Implement pass 2.
-        #   - Defensive guard: if doc_type is DocumentType.OTHER, raise
-        #     UnsupportedDocumentTypeError immediately with a message that
-        #     says extract() should not be called for OTHER (the classifier
-        #     short-circuits earlier). This guard makes extract() safe for
-        #     callers who bypass run().
-        #   - Build tools = [doc_type_extractor(doc_type), flag_for_review()].
-        #   - Call self.client.call(...) with:
-        #       model=self.model,
-        #       max_tokens=self.max_tokens,
-        #       system=prompts.extractor_system_prompt(doc_type),
-        #       tools=tools,
-        #       tool_choice={"type": "any"},
-        #       messages=[{"role": "user", "content": document_text}],
-        #   - Pass the response to _single_tool_use_block(response).
-        #   - If the block.name is "flag_for_review", raise FlaggedForReviewError
-        #     with the reason from block.input.
-        #   - If the block.name is the doc-type extractor's name, return
-        #     MortgageExtraction.model_validate(block.input).
-        #   - Otherwise raise ExtractionError because an unexpected tool was called.
-        if doc_type is DocumentType.OTHER:
-            raise UnsupportedDocumentTypeError(
-                "extract() should not be called for OTHER; classification short-circuits earlier."
-            )
-
-        extractor_def = doc_type_extractor(doc_type)
-        tools: list[ToolDefinition] = [extractor_def, flag_for_review()]
-        msg = self.client.call(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=prompts.extractor_system_prompt(doc_type),
-            tools=tools,
-            tool_choice={"type": "any"},
-            messages=[{"role": "user", "content": document_text}],
-        )
-        tool_block = _single_tool_use_block(msg)
-
-        if tool_block.name == "flag_for_review":
-            reason = tool_block.input.get("reason", "") if isinstance(tool_block.input, dict) else ""
-            raise FlaggedForReviewError(str(reason))
-
-        if tool_block.name == extractor_def["name"]:
-            return MortgageExtraction.model_validate(tool_block.input)
-
-        raise ExtractionError(f"Unexpected tool invoked: {tool_block.name!r}")
+<example name="mismatch">
+<input>
+Paystub for Samira Patel. Base monthly: $4,000.00. Overtime monthly: $600.00. Stated monthly total: $5,100.00.
+</input>
+<reasoning>
+The stated monthly total ($5,100.00) does not equal the sum of the stated components ($4,600.00); record the stated total verbatim rather than silently altering the figure.
+</reasoning>
+<output>
+{"income": {"base_monthly": 4000.0, "overtime_monthly": 600.0, "stated_monthly_total": 5100.0}}
+</output>
+</example>
+"""
 
 
-def _single_tool_use_block(
-    response: Message,
-    *,
-    expected_name: str | None = None,
-) -> ToolUseBlock:
-    """Pull the one ToolUseBlock out of an Anthropic Message response.
+def classifier_system_prompt() -> str:
+    """System prompt for the classifier pass.
 
-    Structured output lives in the ``tool_use`` block, not in the assistant
-    text. Walk ``response.content`` looking for ``ToolUseBlock`` entries; if
-    ``expected_name`` is set, narrow to matching blocks.
+    Provided as-is — the classifier prompt isn't load-bearing for Exercise 3's
+    LO. (You wrote and tested this in Exercise 2 against the placeholder
+    extractor prompts; the rules above don't apply to classify.)
     """
-    # TODO: Implement the tool-use extractor.
-    #   - Filter response.content for instances of ToolUseBlock.
-    #   - If there are none, raise ExtractionError with a message that lists
-    #     the actual content-block types received (e.g. ["TextBlock"]).
-    #   - If expected_name is None, return the first tool-use block.
-    #   - Otherwise return the first block whose .name == expected_name. If
-    #     none match, raise ExtractionError naming the block names received.
-    matches = [item for item in response.content if isinstance(item, ToolUseBlock)]
-    if not matches:
-        block_types = [type(item).__name__ for item in response.content]
-        raise ExtractionError(f"No ToolUseBlock found in response; received {block_types}")
+    return (
+        "You are a document classifier for a mortgage lender. You will receive "
+        "the text of a single mortgage-related document and must call the "
+        "`classify_document` tool exactly once with the document's type and a "
+        "one-sentence reason describing the textual cues that drove the "
+        "classification. Use `other` if the document is not one of the listed "
+        "types or is too damaged to classify confidently."
+    )
 
-    if expected_name is None:
-        return matches[0]
 
-    for block in matches:
-        if block.name == expected_name:
-            return block
+def extractor_system_prompt(doc_type: DocumentType) -> str:
+    """Return the system prompt for the given document type's extractor.
 
-    found_names = [block.name for block in matches]
-    raise ExtractionError(
-        f"Expected tool {expected_name!r}, but received tool_use blocks {found_names}"
+    All extractor prompts share the same normalization rules and few-shot
+    examples; the income-verification prompt additionally surfaces the full
+    explicit categorical criteria block.
+    """
+    if doc_type is DocumentType.INCOME_VERIFICATION:
+        return income_verification_system_prompt()
+
+    intro = (
+        f"You are extracting structured fields for a {doc_type.value} mortgage document. "
+        f"Call extract_{doc_type.value} once with the extracted values, or call "
+        "flag_for_review if the document is too unclear or incomplete to extract.\n\n"
+    )
+    return intro + NORMALIZATION_RULES + "\n" + _FEW_SHOT_EXAMPLES
+
+
+def income_verification_system_prompt() -> str:
+    """Return the income-verification extractor system prompt.
+
+    This is the canonical extractor prompt: it contains the verbatim null-
+    handling criterion as item #1, four numbered categorical criteria, the
+    shared :data:`NORMALIZATION_RULES`, and four contrastive few-shot examples
+    each with an inline ``<reasoning>`` block.
+    """
+    intro = (
+        "You are extracting structured fields for an income_verification mortgage document. "
+        "Call extract_income_verification once with the extracted values, or call "
+        "flag_for_review if the document is unreadable or lacks reliable income figures.\n\n"
+    )
+    return (
+        intro
+        + _CATEGORICAL_CRITERIA
+        + "\n"
+        + NORMALIZATION_RULES
+        + "\n"
+        + _FEW_SHOT_EXAMPLES
     )
