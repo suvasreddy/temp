@@ -1,185 +1,145 @@
-"""Hub-and-spoke coordinator.
+# =====================================================================
+# transaction_agent/hooks.py
+# =====================================================================
+"""Compliance hooks registered on the :class:`HookEngine`.
 
-The coordinator owns all inter-subagent communication. Subagents never call each
-other — every handoff is mediated here. The flow:
-
-1. Spawn defect_classifier and supplier_data in parallel (independent scopes).
-2. Hand the typed outputs to root_cause sequentially.
-3. Hand the hypothesis to report; if it flags a coverage_gap, re-invoke
-       root_cause with a refinement query (bounded by `max_refinements`).
-
-Later steps tighten the handoff contracts and implement the refinement loop.
+Each hook is a deterministic check — the enforcement is programmatic, not prompt-based, so a
+zero-tolerance rule (KYC before money movement) cannot leak.
 """
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Mapping
-from typing import TypeVar
+from transaction_agent.models import HookDecision, SessionState, ToolCall
 
-from pydantic import BaseModel
-
-from manufacturing_qc.models import (
-    CorrectiveActionReport,
-    DefectClassification,
-    DefectReport,
-    RootCauseHypothesis,
-    SubagentReport,
-    SupplierFindings,
-)
-from manufacturing_qc.subagents import (
-    DEFECT_CLASSIFIER,
-    REPORT,
-    ROOT_CAUSE,
-    SUPPLIER_DATA,
-    SubagentRunner,
-)
-
-_M = TypeVar("_M", bound=BaseModel)
-
-SCOPE_COVERAGE: dict[str, str] = {
-    DEFECT_CLASSIFIER.name: "defect-type",
-    SUPPLIER_DATA.name: "sourcing",
-    ROOT_CAUSE.name: "root-cause",
-    REPORT.name: "corrective-action",
-}
-"""Maps each subagent to the dimension of defect analysis it owns. The four
-dimensions are exhaustive for this scope — see PRD §4 AC-01-06."""
+#: Tools that move money and therefore require a completed KYC prerequisite.
+MONEY_MOVEMENT_TOOLS = frozenset({"initiate_transfer", "adjust_balance", "resolve_dispute"})
 
 
-class Coordinator:
-    """Hub of the hub-and-spoke multi-agent system."""
+def kyc_prerequisite_hook(call: ToolCall, state: SessionState) -> HookDecision:
+    """Block money-movement tools until ``verify_kyc`` has recorded a verified id for the customer.
 
-    def __init__(self, runner: SubagentRunner, max_refinements: int = 1) -> None:
-        if max_refinements < 0:
-            raise ValueError("max_refinements must be >= 0")
-        self._runner = runner
-        self._max_refinements = max_refinements
-
-    async def run(self, report: DefectReport) -> CorrectiveActionReport:
-        partial_failures: list[str] = []
-
-        classification, supplier_findings = await self._spawn_independent(report, partial_failures)
-
-        hypothesis = await self._invoke_root_cause(classification, supplier_findings)
-        subagent_report = await self._invoke_report(
-            report.defect_id, hypothesis, partial_failures
-        )
-
-        refinement_rounds = 0
-        while (
-            subagent_report.coverage_gap is not None
-            and refinement_rounds < self._max_refinements
-        ):
-            refinement_rounds += 1
-            hypothesis = await self._invoke_root_cause(
-                classification,
-                supplier_findings,
-                refinement=_build_refinement_query(subagent_report.coverage_gap, hypothesis),
-            )
-            subagent_report = await self._invoke_report(
-                report.defect_id, hypothesis, partial_failures
-            )
-
-        return CorrectiveActionReport(
-            defect_id=report.defect_id,
-            corrective_actions=list(subagent_report.corrective_actions),
-            coverage_gap=subagent_report.coverage_gap,
-            refinement_rounds=refinement_rounds,
-            partial_failures=partial_failures,
-        )
-
-    async def _spawn_independent(
-        self, report: DefectReport, partial_failures: list[str]
-    ) -> tuple[DefectClassification, SupplierFindings | None]:
-        """Spawn classifier and supplier_data concurrently with scoped payloads.
-
-        Each subagent receives only the fields its scope requires. Supplier failure is
-        tolerated and downgrades the supplier output to None; classifier failure is
-        fatal (the rest of the pipeline cannot proceed without a defect type).
-        """
-        results = await asyncio.gather(
-            self._runner.run(DEFECT_CLASSIFIER, {"description": report.description}),
-            self._runner.run(SUPPLIER_DATA, {"component_ids": list(report.component_ids)}),
-            return_exceptions=True,
-        )
-        classifier_result, supplier_result = results
-
-        if isinstance(classifier_result, BaseException):
-            raise classifier_result
-        classification = _expect(classifier_result, DefectClassification)
-
-        supplier_findings: SupplierFindings | None
-        if isinstance(supplier_result, BaseException):
-            partial_failures.append(
-                f"supplier_data: {type(supplier_result).__name__}: {supplier_result}"
-            )
-            supplier_findings = None
-        else:
-            supplier_findings = _expect(supplier_result, SupplierFindings)
-
-        return classification, supplier_findings
-
-    async def _invoke_root_cause(
-        self,
-        classification: DefectClassification,
-        supplier_findings: SupplierFindings | None,
-        refinement: str | None = None,
-    ) -> RootCauseHypothesis:
-        payload = build_root_cause_payload(
-            classification.model_dump(),
-            supplier_findings.model_dump() if supplier_findings is not None else None,
-        )
-        if refinement is not None:
-            payload["refinement"] = refinement
-        result = await self._runner.run(ROOT_CAUSE, payload)
-        return _expect(result, RootCauseHypothesis)
-
-    async def _invoke_report(
-        self,
-        defect_id: str,
-        hypothesis: RootCauseHypothesis,
-        partial_failures: list[str],
-    ) -> SubagentReport:
-        payload = {
-            "defect_id": defect_id,
-            "root_cause_hypothesis": hypothesis.model_dump(),
-            "partial_failures": list(partial_failures),
-        }
-        result = await self._runner.run(REPORT, payload)
-        return _expect(result, SubagentReport)
-
-
-def _build_refinement_query(gap: str, prior: RootCauseHypothesis) -> str:
-    summary = "; ".join(
-        f"{i + 1}) {c.text} ({c.confidence})" for i, c in enumerate(prior.ranked_causes)
-    )
-    return f"Re-investigate: {gap}. Prior hypothesis: {summary}"
-
-
-def build_root_cause_payload(
-    defect_classification: Mapping[str, object],
-    supplier_findings: Mapping[str, object] | None,
-) -> dict[str, object]:
-    """Validate the root-cause subagent's input against the two source schemas
-    and return the structured payload. Raises pydantic.ValidationError if either
-    input is malformed.
-
-    Defined at module scope so the contract is independently testable and so
-    later callers (e.g., a re-entry from the refinement loop) can reuse it.
+    The prerequisite is "a tool returned a verified customer ID"; the engine
+    records that id on a successful ``verify_kyc`` and this hook gates on its presence.
     """
-    DefectClassification.model_validate(defect_classification)
-    if supplier_findings is not None:
-        SupplierFindings.model_validate(supplier_findings)
-    return {
-        "defect_classification": dict(defect_classification),
-        "supplier_findings": (
-            dict(supplier_findings) if supplier_findings is not None else None
-        ),
-    }
+    if call.name in MONEY_MOVEMENT_TOOLS:
+        customer_id = call.input.get("customer_id")
+        if customer_id not in state.verified_customers:
+            return HookDecision.deny(
+                f"KYC prerequisite not met: verify_kyc must succeed for "
+                f"{customer_id} before {call.name}."
+            )
+    return HookDecision.allow()
 
 
-def _expect(value: BaseModel | BaseException, schema: type[_M]) -> _M:
-    if not isinstance(value, schema):
-        got = type(value).__name__
-        raise TypeError(f"runner returned {got}, expected {schema.__name__}")
-    return value
+# =====================================================================
+# transaction_agent/engine.py
+# =====================================================================
+"""The hook engine: deterministic enforcement around every tool call.
+
+Firing sites (the one ambiguity pinned by spec validation):
+
+- ``PreToolUse`` hooks fire **after** the model emits a tool call and **before** the tool
+  function runs; the first non-``allow`` decision short-circuits and the tool never executes.
+- ``PostToolUse`` hooks fire **after** the tool function returns and **before** the result is
+  handed back to the model, so the model only ever sees canonicalized data.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, Protocol
+
+from transaction_agent.models import (
+    ComplianceLog,
+    DecisionType,
+    HookDecision,
+    SessionState,
+    ToolCall,
+    ToolResult,
+)
+
+ToolFn = "object"  # callables returning dict[str, Any]; kept loose so spies/fakes interchange.
+
+
+class PreToolUseHook(Protocol):
+    def __call__(self, call: ToolCall, state: SessionState) -> HookDecision: ...
+
+
+class PostToolUseHook(Protocol):
+    def __call__(
+        self, tool_name: str, result: dict[str, Any], state: SessionState
+    ) -> dict[str, Any]: ...
+
+
+class HookEngine:
+    """Runs registered hooks around tool dispatch and records every decision."""
+
+    def __init__(self) -> None:
+        self._pre: list[PreToolUseHook] = []
+        self._post: list[PostToolUseHook] = []
+        self.log = ComplianceLog()
+        self.queues: dict[str, list[dict[str, Any]]] = {}
+
+    def register_pre(self, hook: PreToolUseHook) -> None:
+        self._pre.append(hook)
+
+    def register_post(self, hook: PostToolUseHook) -> None:
+        self._post.append(hook)
+
+    @property
+    def compliance_review_queue(self) -> list[dict[str, Any]]:
+        return self.queues.setdefault("compliance_review_queue", [])
+
+    def run_pre(self, call: ToolCall, state: SessionState) -> HookDecision:
+        """Run PreToolUse hooks in registration order, short-circuiting on the first non-allow."""
+        for hook in self._pre:
+            decision = hook(call, state)
+            if not decision.is_allow:
+                return decision
+        return HookDecision.allow()
+
+    def run_post(
+        self, tool_name: str, result: dict[str, Any], state: SessionState
+    ) -> dict[str, Any]:
+        """Run PostToolUse hooks in order, threading the transformed result through each."""
+        for hook in self._post:
+            result = hook(tool_name, result, state)
+        return result
+
+    def execute_tool_call(
+        self,
+        call: ToolCall,
+        state: SessionState,
+        registry: Mapping[str, Any],
+    ) -> ToolResult:
+        """Enforce hooks, dispatch the tool if allowed, return the result the model will see."""
+        customer_id = call.input.get("customer_id")
+        decision = self.run_pre(call, state)
+        self.log.record(call.name, customer_id, decision.decision, decision.reason)
+
+        if decision.decision is DecisionType.DENY:
+            return self._business_error(call.name, decision.reason)
+
+        if decision.decision is DecisionType.REDIRECT:
+            target = decision.target or "compliance_review_queue"
+            self.queues.setdefault(target, []).append(decision.payload or {})
+            return self._business_error(
+                call.name,
+                f"{decision.reason}: transfer held for human compliance review, not executed.",
+            )
+
+        raw = registry[call.name](**call.input)
+        result = self.run_post(call.name, raw, state)
+
+        if call.name == "verify_kyc" and result.get("kyc_verified") and result.get("customer_id"):
+            state.verified_customers.add(result["customer_id"])
+
+        return ToolResult(tool_name=call.name, content=result, is_error=False)
+
+    @staticmethod
+    def _business_error(tool_name: str, reason: str) -> ToolResult:
+        return ToolResult(
+            tool_name=tool_name,
+            content=reason,
+            is_error=True,
+            error_category="business",
+            is_retryable=False,
+        )
