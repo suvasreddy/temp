@@ -72,7 +72,6 @@ def extract_with_retry(
                 policy_id=policy_id,
                 reason=error.message,
                 detected_pattern=error.detected_pattern,
-                validation_history=list(history),
             )
 
         if error.category in {"format", "consistency"}:
@@ -92,7 +91,6 @@ def extract_with_retry(
         policy_id=policy_id,
         reason=last_error.message,
         detected_pattern=f"retries_exhausted__{last_error.detected_pattern}",
-        validation_history=list(history),
     )
 
 
