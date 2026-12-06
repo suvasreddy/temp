@@ -1,1 +1,123 @@
-ANTHROPIC_API_KEY="test-key" ANTHROPIC_BASE_URL="https://api.anthropic.com" .venv/bin/pytest -v
+"""System prompts, normalization rules, and few-shot examples.
+
+The prompts in this module teach the extractor *how* to handle the cases the
+schema alone cannot enforce: when to return null instead of fabricating, how to
+normalize informal numerics, and how to record arithmetic discrepancies
+verbatim rather than silently correcting them.
+
+The single source of truth for normalization is :data:`NORMALIZATION_RULES`,
+which is interpolated into every extractor system prompt and is the canonical
+reference for the rules described in the module docstrings of
+:mod:`mortgage_extractor.schema` and :mod:`mortgage_extractor.models`.
+"""
+from __future__ import annotations
+
+from mortgage_extractor.models import DocumentType
+
+NORMALIZATION_RULES = """\
+Normalization rules (canonical reference):
+- Square footage: convert area figures to an integer number of square feet (e.g. "about 2,400 sq ft" -> 2400).
+- Currency: strip currency symbols and commas and output a numeric value (e.g. "$485,000" -> 485000.0).
+- Percentage: convert percentage rates to decimal form (e.g. "6.5%" -> 0.065).
+"""
+
+_CATEGORICAL_CRITERIA = """\
+1. Return null for any field not explicitly stated in the document. Do not infer, default, or fabricate. Never emit placeholder or sentinel strings such as "UNKNOWN", "N/A", or "<UNKNOWD>" for missing fields.
+2. Separate regular base pay from variable compensation such as bonus, commission, and overtime; do not roll distinct pay lines into a single field unless the document explicitly combines them.
+3. When a categorical value falls outside the allowed enum options, set the enum field to "other" and write the specific explanation into the corresponding *_detail field.
+4. Emit numeric values as numbers (integers or floats) rather than quoted strings or formatted text.
+"""
+
+_FEW_SHOT_EXAMPLES = """\
+<example name="clean">
+<input>
+Paystub for Jordan Taylor. Regular base pay: $6,500.00/mo. Monthly bonus: $500.00. YTD bonus: $2,000.00. Overtime: $250.00/mo. Stated monthly total: $7,250.00.
+</input>
+<reasoning>
+Every income line item and the stated monthly total are explicitly given and match cleanly, so each field is populated directly without guessing.
+</reasoning>
+<output>
+{"income": {"base_monthly": 6500.0, "bonus_monthly": 500.0, "bonus_ytd": 2000.0, "overtime_monthly": 250.0, "stated_monthly_total": 7250.0}}
+</output>
+</example>
+
+<example name="missing">
+<input>
+Paystub for Casey Brooks. Base salary: $5,200.00 per month. No bonus this year.
+</input>
+<reasoning>
+bonus_ytd is null because the document says no bonus this year — fabricating a zero would imply zero earned, not zero reported, and unmentioned fields like bonus_monthly remain null rather than using placeholder strings.
+</reasoning>
+<output>
+{"income": {"base_monthly": 5200.0, "bonus_monthly": null, "bonus_ytd": null}}
+</output>
+</example>
+
+<example name="informal">
+<input>
+Appraisal summary for 742 Evergreen Terrace: single-family detached home, living area about 2,400 sq ft, estimated value $485,000, interest rate quoted at 6.5%.
+</input>
+<reasoning>
+Informal phrasing like "about 2,400 sq ft" normalizes to the integer 2400 rather than a string or rounded guess, while currency and percentage values follow the standard numeric normalization rules.
+</reasoning>
+<output>
+{"property": {"address": "742 Evergreen Terrace", "property_type": "single_family", "gross_living_area_sqft": 2400, "appraised_value": 485000.0}, "loan": {"interest_rate": 0.065}}
+</output>
+</example>
+
+<example name="mismatch">
+<input>
+Paystub for Samira Patel. Base monthly: $4,000.00. Overtime monthly: $600.00. Stated monthly total: $5,100.00.
+</input>
+<reasoning>
+The stated monthly total ($5,100.00) does not equal the sum of the stated components ($4,600.00); record the stated total verbatim rather than silently altering the figure.
+</reasoning>
+<output>
+{"income": {"base_monthly": 4000.0, "overtime_monthly": 600.0, "stated_monthly_total": 5100.0}}
+</output>
+</example>
+"""
+
+
+def classifier_system_prompt() -> str:
+    """System prompt for the classifier pass."""
+    return (
+        "You are a document classifier for a mortgage lender. You will receive "
+        "the text of a single mortgage-related document and must call the "
+        "`classify_document` tool exactly once with the document's type and a "
+        "one-sentence reason describing the textual cues that drove the "
+        "classification. Use `other` if the document is not one of the listed "
+        "types or is too damaged to classify confidently."
+    )
+
+
+def extractor_system_prompt(doc_type: DocumentType) -> str:
+    """Return the system prompt for the given document type's extractor."""
+    if doc_type is DocumentType.INCOME_VERIFICATION:
+        return income_verification_system_prompt()
+
+    intro = (
+        f"You are extracting structured fields for a {doc_type.value} mortgage document. "
+        f"Call extract_{doc_type.value} once with the extracted values, or call "
+        "flag_for_review if the document is too unclear or incomplete to extract. "
+        "Use null for any unstated field and never invent placeholder strings.\n\n"
+    )
+    return intro + NORMALIZATION_RULES + "\n" + _FEW_SHOT_EXAMPLES
+
+
+def income_verification_system_prompt() -> str:
+    """Return the income-verification extractor system prompt."""
+    intro = (
+        "You are extracting structured fields for an income_verification mortgage document. "
+        "Call extract_income_verification once with the extracted values, or call "
+        "flag_for_review if the document is unreadable or lacks reliable income figures. "
+        "Use null for any unstated field and never invent placeholder strings.\n\n"
+    )
+    return (
+        intro
+        + _CATEGORICAL_CRITERIA
+        + "\n"
+        + NORMALIZATION_RULES
+        + "\n"
+        + _FEW_SHOT_EXAMPLES
+    )
