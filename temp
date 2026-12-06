@@ -1,123 +1,188 @@
-"""System prompts, normalization rules, and few-shot examples.
+# ============================================================================
+# FILE 1: mortgage_extractor/models.py
+# ============================================================================
+"""Typed result objects returned by the extraction pipeline.
 
-The prompts in this module teach the extractor *how* to handle the cases the
-schema alone cannot enforce: when to return null instead of fabricating, how to
-normalize informal numerics, and how to record arithmetic discrepancies
-verbatim rather than silently correcting them.
-
-The single source of truth for normalization is :data:`NORMALIZATION_RULES`,
-which is interpolated into every extractor system prompt and is the canonical
-reference for the rules described in the module docstrings of
-:mod:`mortgage_extractor.schema` and :mod:`mortgage_extractor.models`.
+These are Pydantic models so they (a) validate input shape automatically when
+constructed from a ``tool_use`` block's input dict, and (b) round-trip cleanly
+to JSON via ``model_dump()`` / ``model_validate()`` — which is how recorded
+fixtures stay deterministic.
 """
 from __future__ import annotations
 
-from mortgage_extractor.models import DocumentType
+from enum import StrEnum
 
-NORMALIZATION_RULES = """\
-Normalization rules (canonical reference):
-- Square footage: convert area figures to an integer number of square feet (e.g. "about 2,400 sq ft" -> 2400).
-- Currency: strip currency symbols and commas and output a numeric value (e.g. "$485,000" -> 485000.0).
-- Percentage: convert percentage rates to decimal form (e.g. "6.5%" -> 0.065).
+from pydantic import BaseModel, ConfigDict
+
+
+class DocumentType(StrEnum):
+    LOAN_APPLICATION = "loan_application"
+    APPRAISAL = "appraisal"
+    INCOME_VERIFICATION = "income_verification"
+    OTHER = "other"
+
+
+class _BaseRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Borrower(_BaseRecord):
+    full_name: str
+    coborrower_name: str | None = None
+    ssn_last4: str | None = None
+    date_of_birth: str | None = None
+    email: str | None = None
+    phone: str | None = None
+
+
+class Property(_BaseRecord):
+    address: str
+    property_type: str
+    property_type_detail: str | None = None
+    occupancy_type: str | None = None
+    occupancy_type_detail: str | None = None
+    year_built: int | None = None
+    gross_living_area_sqft: int | None = None
+    hoa_dues_monthly: float | None = None
+    appraised_value: float | None = None
+
+
+class Loan(_BaseRecord):
+    amount: float
+    term_months: int | None = None
+    interest_rate: float | None = None
+    loan_purpose: str | None = None
+    loan_purpose_detail: str | None = None
+    loan_program: str | None = None
+
+
+class Income(_BaseRecord):
+    base_monthly: float | None = None
+    bonus_monthly: float | None = None
+    bonus_ytd: float | None = None
+    commission_monthly: float | None = None
+    overtime_monthly: float | None = None
+    other_monthly: float | None = None
+    stated_monthly_total: float | None = None
+
+    @property
+    def calculated_monthly_total(self) -> float | None:
+        """Sum of the per-component monthly fields, or ``None`` if none set.
+
+        ``None`` (versus ``0.0``) distinguishes "the document stated no income
+        components" from "the document stated all components are zero". The
+        validator interprets the two cases differently.
+        """
+        raw_values = [
+            self.base_monthly,
+            self.bonus_monthly,
+            self.commission_monthly,
+            self.overtime_monthly,
+            self.other_monthly,
+        ]
+        present = [v for v in raw_values if v is not None]
+        if not present:
+            return None
+        return float(sum(present))
+
+
+class MortgageExtraction(_BaseRecord):
+    """Structured result of extracting one mortgage document.
+
+    Every top-level section is optional at the Python level because different
+    document types carry different sections (an appraisal has no income; an
+    income-verification document has no loan). Per-document-type extractors
+    narrow the JSON Schema ``required`` list so the model knows which sections
+    it must populate; this Pydantic model accepts whichever sections were
+    asked for and validates their interior shape.
+    """
+
+    borrower: Borrower | None = None
+    property: Property | None = None
+    loan: Loan | None = None
+    income: Income | None = None
+
+
+class Classification(_BaseRecord):
+    """Result of the classification pass."""
+
+    document_type: DocumentType
+    reason: str
+
+
+class Discrepancy(_BaseRecord):
+    """One arithmetic inconsistency surfaced by the validator."""
+
+    field: str
+    calculated: float
+    stated: float
+    delta: float
+
+
+class ValidationReport(_BaseRecord):
+    """Output of the mathematical-consistency validator."""
+
+    consistent: bool
+    discrepancies: list[Discrepancy] = []
+
+
+# ============================================================================
+# FILE 2: mortgage_extractor/validator.py
+# ============================================================================
+"""Mathematical-consistency validator.
+
+The extractor pulls two redundant values from any line-itemized total: the
+``calculated`` sum (computed in Python from the per-component fields) and the
+``stated`` total (extracted verbatim from the document). When the document is
+internally consistent these agree; when they don't, the discrepancy is
+surfaced for human review rather than silently corrected.
+
+The default tolerance is one dollar — small enough to catch real arithmetic
+errors, loose enough to absorb cent-level OCR rounding that upstream document
+conversion sometimes introduces. Override per-call when a domain demands
+zero-tolerance or a percentage-based threshold.
 """
+from __future__ import annotations
 
-_CATEGORICAL_CRITERIA = """\
-1. Return null for any field not explicitly stated in the document. Do not infer, default, or fabricate. Never emit placeholder or sentinel strings such as "UNKNOWN", "N/A", or "<UNKNOWD>" for missing fields.
-2. Separate regular base pay from variable compensation such as bonus, commission, and overtime; do not roll distinct pay lines into a single field unless the document explicitly combines them.
-3. When a categorical value falls outside the allowed enum options, set the enum field to "other" and write the specific explanation into the corresponding *_detail field.
-4. Emit numeric values as numbers (integers or floats) rather than quoted strings or formatted text.
-"""
-
-_FEW_SHOT_EXAMPLES = """\
-<example name="clean">
-<input>
-Paystub for Jordan Taylor. Regular base pay: $6,500.00/mo. Monthly bonus: $500.00. YTD bonus: $2,000.00. Overtime: $250.00/mo. Stated monthly total: $7,250.00.
-</input>
-<reasoning>
-Every income line item and the stated monthly total are explicitly given and match cleanly, so each field is populated directly without guessing.
-</reasoning>
-<output>
-{"income": {"base_monthly": 6500.0, "bonus_monthly": 500.0, "bonus_ytd": 2000.0, "overtime_monthly": 250.0, "stated_monthly_total": 7250.0}}
-</output>
-</example>
-
-<example name="missing">
-<input>
-Paystub for Casey Brooks. Base salary: $5,200.00 per month. No bonus this year.
-</input>
-<reasoning>
-bonus_ytd is null because the document says no bonus this year — fabricating a zero would imply zero earned, not zero reported, and unmentioned fields like bonus_monthly remain null rather than using placeholder strings.
-</reasoning>
-<output>
-{"income": {"base_monthly": 5200.0, "bonus_monthly": null, "bonus_ytd": null}}
-</output>
-</example>
-
-<example name="informal">
-<input>
-Appraisal summary for 742 Evergreen Terrace: single-family detached home, living area about 2,400 sq ft, estimated value $485,000, interest rate quoted at 6.5%.
-</input>
-<reasoning>
-Informal phrasing like "about 2,400 sq ft" normalizes to the integer 2400 rather than a string or rounded guess, while currency and percentage values follow the standard numeric normalization rules.
-</reasoning>
-<output>
-{"property": {"address": "742 Evergreen Terrace", "property_type": "single_family", "gross_living_area_sqft": 2400, "appraised_value": 485000.0}, "loan": {"interest_rate": 0.065}}
-</output>
-</example>
-
-<example name="mismatch">
-<input>
-Paystub for Samira Patel. Base monthly: $4,000.00. Overtime monthly: $600.00. Stated monthly total: $5,100.00.
-</input>
-<reasoning>
-The stated monthly total ($5,100.00) does not equal the sum of the stated components ($4,600.00); record the stated total verbatim rather than silently altering the figure.
-</reasoning>
-<output>
-{"income": {"base_monthly": 4000.0, "overtime_monthly": 600.0, "stated_monthly_total": 5100.0}}
-</output>
-</example>
-"""
+from mortgage_extractor.config import DEFAULT_TOLERANCE_USD
+from mortgage_extractor.models import (
+    Discrepancy,
+    MortgageExtraction,
+    ValidationReport,
+)
 
 
-def classifier_system_prompt() -> str:
-    """System prompt for the classifier pass."""
-    return (
-        "You are a document classifier for a mortgage lender. You will receive "
-        "the text of a single mortgage-related document and must call the "
-        "`classify_document` tool exactly once with the document's type and a "
-        "one-sentence reason describing the textual cues that drove the "
-        "classification. Use `other` if the document is not one of the listed "
-        "types or is too damaged to classify confidently."
-    )
+def validate(
+    extraction: MortgageExtraction,
+    *,
+    tolerance: float = DEFAULT_TOLERANCE_USD,
+) -> ValidationReport:
+    """Return a consistency report for ``extraction``.
 
+    The validator currently checks one line-itemized total: ``total_monthly_income``,
+    comparing ``Income.calculated_monthly_total`` against
+    ``Income.stated_monthly_total``. Additional checks would be added the same
+    way (compute, compare against stated, emit a :class:`Discrepancy` on mismatch).
+    """
+    issues: list[Discrepancy] = []
 
-def extractor_system_prompt(doc_type: DocumentType) -> str:
-    """Return the system prompt for the given document type's extractor."""
-    if doc_type is DocumentType.INCOME_VERIFICATION:
-        return income_verification_system_prompt()
+    inc = extraction.income
+    if inc is not None:
+        calc_total = inc.calculated_monthly_total
+        stated_total = inc.stated_monthly_total
+        if calc_total is not None and stated_total is not None:
+            diff = round(calc_total - stated_total, 2)
+            if abs(diff) > tolerance:
+                issues.append(
+                    Discrepancy(
+                        field="total_monthly_income",
+                        calculated=round(calc_total, 2),
+                        stated=round(stated_total, 2),
+                        delta=diff,
+                    )
+                )
 
-    intro = (
-        f"You are extracting structured fields for a {doc_type.value} mortgage document. "
-        f"Call extract_{doc_type.value} once with the extracted values, or call "
-        "flag_for_review if the document is too unclear or incomplete to extract. "
-        "Use null for any unstated field and never invent placeholder strings.\n\n"
-    )
-    return intro + NORMALIZATION_RULES + "\n" + _FEW_SHOT_EXAMPLES
-
-
-def income_verification_system_prompt() -> str:
-    """Return the income-verification extractor system prompt."""
-    intro = (
-        "You are extracting structured fields for an income_verification mortgage document. "
-        "Call extract_income_verification once with the extracted values, or call "
-        "flag_for_review if the document is unreadable or lacks reliable income figures. "
-        "Use null for any unstated field and never invent placeholder strings.\n\n"
-    )
-    return (
-        intro
-        + _CATEGORICAL_CRITERIA
-        + "\n"
-        + NORMALIZATION_RULES
-        + "\n"
-        + _FEW_SHOT_EXAMPLES
+    return ValidationReport(
+        consistent=len(issues) == 0,
+        discrepancies=issues,
     )
