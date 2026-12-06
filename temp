@@ -1,337 +1,193 @@
-# ============================================================================
-# FILE 1: mortgage_extractor/schema.py
-# ============================================================================
-"""JSON Schema for mortgage document extraction.
+"""Two-pass extraction pipeline: classify, then extract.
 
-The schema is a single canonical structure spanning all three document types
-(loan application, appraisal, income verification). Per-document-type extractor
-tools share these properties but differ in their ``required`` lists.
+The classification pass uses ``tool_choice={"type":"tool","name":...}`` — the
+model is forced to call the classifier and cannot return free text. The
+extraction pass uses ``tool_choice={"type":"any"}`` against a small set of
+doc-type-specific tools (a primary extractor plus a ``flag_for_review`` escape
+hatch). ``"any"`` rather than ``"auto"`` because ``"auto"`` would permit a
+conversational text fallback; ``"any"`` guarantees a ``tool_use`` block.
 
-Nullable fields use the union-type idiom (``type: ["<base>", "null"]``) so the
-model can return ``null`` for absent fields rather than fabricating values.
-Categorical fields that may grow over time use the ``enum + "other" + *_detail``
-pattern: when none of the enum members fit, the model emits ``"other"`` and
-writes a free-text reason into the sibling ``_detail`` field.
+This is a broad-then-pinpoint pattern: classify the document first, then drill
+into the doc-type-specific extractor with a fallback for unrecoverable cases.
 """
 from __future__ import annotations
 
-from typing import Any
+import logging
 
-JsonSchema = dict[str, Any]
+from anthropic.types import Message, ToolUseBlock
 
+from mortgage_extractor import prompts
+from mortgage_extractor.client import RecordingClient
+from mortgage_extractor.config import DEFAULT_MAX_TOKENS, DEFAULT_MODEL
+from mortgage_extractor.errors import (
+    ExtractionError,
+    FlaggedForReviewError,
+    UnsupportedDocumentTypeError,
+)
+from mortgage_extractor.models import (
+    Classification,
+    DocumentType,
+    MortgageExtraction,
+)
+from mortgage_extractor.tools import (
+    ToolDefinition,
+    classify_document,
+    doc_type_extractor,
+    flag_for_review,
+)
 
-# TODO: Define the closed-but-extendable categorical value lists. Each list is
-# an enum that the model will pick from. The final entry of every list must be
-# "other" so the model has a legal escape hatch when the document names a
-# category the schema does not yet cover.
-PROPERTY_TYPES: list[str] = [
-    "single_family",
-    "condo",
-    "townhouse",
-    "multi_family",
-    "manufactured",
-    "other",
-]
-OCCUPANCY_TYPES: list[str] = [
-    "primary_residence",
-    "second_home",
-    "investment_property",
-    "other",
-]
-LOAN_PURPOSES: list[str] = [
-    "purchase",
-    "refinance_rate_term",
-    "refinance_cash_out",
-    "other",
-]
+log = logging.getLogger(__name__)
 
 
-def mortgage_data_schema() -> JsonSchema:
-    """Return the canonical JSON Schema for mortgage data extraction.
+class Pipeline:
+    """Two-pass classifier + extractor over the Anthropic Messages API."""
 
-    The schema is an object with four top-level sub-objects: borrower,
-    property, loan, and income. Each sub-object has its own ``properties`` map
-    and ``required`` list. The top-level ``required`` list names the
-    sub-objects that must always be present.
+    def __init__(
+        self,
+        *,
+        model: str = DEFAULT_MODEL,
+        client: RecordingClient | None = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+    ) -> None:
+        self.model = model
+        self.client = client or RecordingClient()
+        self.max_tokens = max_tokens
 
-    Design rules for this schema (these are the LO):
+    def run(self, document_text: str) -> MortgageExtraction:
+        """Classify, then extract. Short-circuit on DocumentType.OTHER."""
+        # TODO: Run the two-pass flow:
+        #   1. Call self.classify_document(document_text). Save the result.
+        #   2. If the classified document_type is DocumentType.OTHER, raise
+        #      UnsupportedDocumentTypeError with the classification's reason.
+        #      (The error class is already imported.)
+        #   3. Otherwise return self.extract(document_text, classification.document_type).
+        classified = self.classify_document(document_text)
+        if classified.document_type is DocumentType.OTHER:
+            raise UnsupportedDocumentTypeError(classified.reason)
+        return self.extract(document_text, classified.document_type)
 
-1. A field that is reliably present in the document goes in the relevant
-       sub-object's ``required`` list and has a plain ``type: "<base>"``.
-2. A field that is often absent uses the nullable union idiom:
-       ``type: ["<base>", "null"]`` and stays out of ``required``.
-3. A categorical field whose value space will grow over time uses an
-       ``enum`` ending in ``"other"`` and is paired with a sibling
-       ``*_detail`` string field that captures the free-text spillover when
-       the model emits ``"other"``.
-4. Per-document-type ``required`` lists (set by ``tools.doc_type_extractor``
-       at extraction time) override the schema's top-level required list. Mark
-       only what every document type carries here at the schema level.
+    def classify_document(self, document_text: str) -> Classification:
+        """Pass 1: forced classifier call.
+
+        Force the model to call the classifier tool exactly once via
+        ``tool_choice={"type": "tool", "name": <classifier name>}``. This pass
+        must produce a routing decision, not free text.
+        """
+        # TODO: Implement pass 1.
+        #   - Get the classifier tool definition by calling classify_document()
+        #     (the function imported from mortgage_extractor.tools).
+        #   - Call self.client.call(...) with these kwargs:
+        #       model=self.model,
+        #       max_tokens=self.max_tokens,
+        #       system=prompts.classifier_system_prompt(),
+        #       tools=[<the classifier tool definition>],
+        #       tool_choice={"type": "tool", "name": <the classifier's name>},
+        #       messages=[{"role": "user", "content": document_text}],
+        #   - Pass the response to _single_tool_use_block(..., expected_name=<classifier name>).
+        #   - Return Classification.model_validate(block.input).
+        tool_def = classify_document()
+        tool_name = tool_def["name"]
+        msg = self.client.call(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            system=prompts.classifier_system_prompt(),
+            tools=[tool_def],
+            tool_choice={"type": "tool", "name": tool_name},
+            messages=[{"role": "user", "content": document_text}],
+        )
+        tool_block = _single_tool_use_block(msg, expected_name=tool_name)
+        return Classification.model_validate(tool_block.input)
+
+    def extract(
+        self,
+        document_text: str,
+        doc_type: DocumentType,
+    ) -> MortgageExtraction:
+        """Pass 2: tool_choice="any" extraction.
+
+        Register the doc-type-specific extractor alongside ``flag_for_review``
+        and let the model choose. ``"any"`` is what makes that choice
+        meaningful — with a single tool registered, the API would behave the
+        same as forced.
+        """
+        # TODO: Implement pass 2.
+        #   - Defensive guard: if doc_type is DocumentType.OTHER, raise
+        #     UnsupportedDocumentTypeError immediately with a message that
+        #     says extract() should not be called for OTHER (the classifier
+        #     short-circuits earlier). This guard makes extract() safe for
+        #     callers who bypass run().
+        #   - Build tools = [doc_type_extractor(doc_type), flag_for_review()].
+        #   - Call self.client.call(...) with:
+        #       model=self.model,
+        #       max_tokens=self.max_tokens,
+        #       system=prompts.extractor_system_prompt(doc_type),
+        #       tools=tools,
+        #       tool_choice={"type": "any"},
+        #       messages=[{"role": "user", "content": document_text}],
+        #   - Pass the response to _single_tool_use_block(response).
+        #   - If the block.name is "flag_for_review", raise FlaggedForReviewError
+        #     with the reason from block.input.
+        #   - If the block.name is the doc-type extractor's name, return
+        #     MortgageExtraction.model_validate(block.input).
+        #   - Otherwise raise ExtractionError because an unexpected tool was called.
+        if doc_type is DocumentType.OTHER:
+            raise UnsupportedDocumentTypeError(
+                "extract() should not be called for OTHER; classification short-circuits earlier."
+            )
+
+        extractor_def = doc_type_extractor(doc_type)
+        tools: list[ToolDefinition] = [extractor_def, flag_for_review()]
+        msg = self.client.call(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            system=prompts.extractor_system_prompt(doc_type),
+            tools=tools,
+            tool_choice={"type": "any"},
+            messages=[{"role": "user", "content": document_text}],
+        )
+        tool_block = _single_tool_use_block(msg)
+
+        if tool_block.name == "flag_for_review":
+            reason = tool_block.input.get("reason", "") if isinstance(tool_block.input, dict) else ""
+            raise FlaggedForReviewError(str(reason))
+
+        if tool_block.name == extractor_def["name"]:
+            return MortgageExtraction.model_validate(tool_block.input)
+
+        raise ExtractionError(f"Unexpected tool invoked: {tool_block.name!r}")
+
+
+def _single_tool_use_block(
+    response: Message,
+    *,
+    expected_name: str | None = None,
+) -> ToolUseBlock:
+    """Pull the one ToolUseBlock out of an Anthropic Message response.
+
+    Structured output lives in the ``tool_use`` block, not in the assistant
+    text. Walk ``response.content`` looking for ``ToolUseBlock`` entries; if
+    ``expected_name`` is set, narrow to matching blocks.
     """
-    return {
-        "type": "object",
-        "properties": {
-            "borrower": {
-                "type": "object",
-                "properties": {
-                    "full_name": {"type": "string"},
-                    "coborrower_name": {"type": ["string", "null"]},
-                    "email": {"type": ["string", "null"]},
-                    "phone": {"type": ["string", "null"]},
-                },
-                "required": ["full_name"],
-            },
-            "property": {
-                "type": "object",
-                "properties": {
-                    "address": {"type": "string"},
-                    "property_type": {
-                        "type": "string",
-                        "enum": PROPERTY_TYPES,
-                    },
-                    "property_type_detail": {
-                        "type": ["string", "null"],
-                        "description": (
-                            "Free-text detail when property_type is 'other'; "
-                            "null when a standard enum value applies."
-                        ),
-                    },
-                    "occupancy_type": {
-                        "type": "string",
-                        "enum": OCCUPANCY_TYPES,
-                    },
-                    "occupancy_type_detail": {
-                        "type": ["string", "null"],
-                        "description": (
-                            "Free-text detail when occupancy_type is 'other'; "
-                            "null when a standard enum value applies."
-                        ),
-                    },
-                    "year_built": {"type": ["integer", "null"]},
-                    "hoa_dues_monthly": {"type": ["number", "null"]},
-                    "appraised_value": {"type": ["number", "null"]},
-                },
-                "required": ["address", "property_type", "occupancy_type"],
-            },
-            "loan": {
-                "type": "object",
-                "properties": {
-                    "amount": {"type": "number"},
-                    "loan_purpose": {
-                        "type": "string",
-                        "enum": LOAN_PURPOSES,
-                    },
-                    "loan_purpose_detail": {
-                        "type": ["string", "null"],
-                        "description": (
-                            "Free-text detail when loan_purpose is 'other'; "
-                            "null when a standard enum value applies."
-                        ),
-                    },
-                    "term_months": {"type": ["integer", "null"]},
-                    "interest_rate": {"type": ["number", "null"]},
-                },
-                "required": ["amount", "loan_purpose"],
-            },
-            "income": {
-                "type": "object",
-                "properties": {
-                    "monthly_gross": {"type": ["number", "null"]},
-                    "bonus_ytd": {"type": ["number", "null"]},
-                    "overtime_ytd": {"type": ["number", "null"]},
-                    "employer_name": {"type": ["string", "null"]},
-                },
-                "required": [],
-            },
-        },
-        "required": ["borrower", "property", "loan", "income"],
-    }
+    # TODO: Implement the tool-use extractor.
+    #   - Filter response.content for instances of ToolUseBlock.
+    #   - If there are none, raise ExtractionError with a message that lists
+    #     the actual content-block types received (e.g. ["TextBlock"]).
+    #   - If expected_name is None, return the first tool-use block.
+    #   - Otherwise return the first block whose .name == expected_name. If
+    #     none match, raise ExtractionError naming the block names received.
+    matches = [item for item in response.content if isinstance(item, ToolUseBlock)]
+    if not matches:
+        block_types = [type(item).__name__ for item in response.content]
+        raise ExtractionError(f"No ToolUseBlock found in response; received {block_types}")
 
+    if expected_name is None:
+        return matches[0]
 
-def list_nullable_fields(schema: JsonSchema) -> list[str]:
-    """Return dotted paths of every nullable leaf field in the schema.
+    for block in matches:
+        if block.name == expected_name:
+            return block
 
-    A leaf is "nullable" when its declared ``type`` is a list containing
-    ``"null"`` (the JSON Schema idiom for union with null). Object-typed
-    properties are traversed recursively.
-    """
-    nullable_paths: list[str] = []
-
-    def _collect(node: dict[str, Any], prefix: str) -> None:
-        props = node.get("properties")
-        if not isinstance(props, dict):
-            return
-        for field_name, field_schema in props.items():
-            if not isinstance(field_schema, dict):
-                continue
-            path = f"{prefix}.{field_name}" if prefix else field_name
-            field_type = field_schema.get("type")
-            if isinstance(field_type, list) and "null" in field_type:
-                nullable_paths.append(path)
-            elif field_type == "object":
-                _collect(field_schema, path)
-
-    _collect(schema, "")
-    return nullable_paths
-
-
-# ============================================================================
-# FILE 2: mortgage_extractor/tools.py
-# ============================================================================
-"""Anthropic tool definitions for the mortgage extraction pipeline.
-
-A "tool" in the Anthropic Messages API is a JSON object with a ``name``,
-``description``, and ``input_schema`` (JSON Schema). When the API returns a
-``tool_use`` content block, its ``input`` is guaranteed to validate against
-this schema, which is how this project enforces structured output.
-
-The canonical extractor tool, :func:`extract_mortgage_data`, will be registered
-for the second pass of the pipeline in Exercise 2. The classifier tool,
-:func:`classify_document`, will be registered for the forced first pass. Both
-share the schema you build in :mod:`mortgage_extractor.schema`.
-"""
-from __future__ import annotations
-
-from typing import TypedDict
-
-from mortgage_extractor.models import DocumentType
-from mortgage_extractor.schema import JsonSchema, mortgage_data_schema
-
-
-class ToolDefinition(TypedDict):
-    name: str
-    description: str
-    input_schema: JsonSchema
-
-
-def extract_mortgage_data() -> ToolDefinition:
-    """Return the canonical mortgage-data extractor tool definition.
-
-    The tool's input_schema is the full mortgage_data_schema. The description
-    is the model's read-once instruction sheet for what the tool extracts.
-    """
-    return {
-        "name": "extract_mortgage_data",
-        "description": (
-            "Extract structured mortgage fields from borrower, property, loan, and "
-            "income sections based strictly on the document text. Return null for "
-            "any optional or unstated field rather than guessing or fabricating "
-            "values. Whenever a categorical field does not match a listed option, "
-            "set that field to 'other' and record the exact details in the "
-            "corresponding *_detail field."
-        ),
-        "input_schema": mortgage_data_schema(),
-    }
-
-
-def classify_document() -> ToolDefinition:
-    """Return the document-classifier tool definition.
-
-    The classifier returns one of the four supported document types plus a
-    one-sentence reason. The reason is what surfaces in
-    ``UnsupportedDocumentTypeError`` when the type is ``"other"``.
-    """
-    return {
-        "name": "classify_document",
-        "description": (
-            "Classify the mortgage document into loan_application, appraisal, "
-            "income_verification, or other, along with a concise reason."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "document_type": {
-                    "type": "string",
-                    "enum": [
-                        "loan_application",
-                        "appraisal",
-                        "income_verification",
-                        "other",
-                    ],
-                },
-                "reason": {
-                    "type": "string",
-                },
-            },
-            "required": ["document_type", "reason"],
-        },
-    }
-
-
-def doc_type_extractor(doc_type: DocumentType) -> ToolDefinition:
-    """Return a doc-type-tailored extractor tool.
-
-    The canonical schema is shared across document types. This function
-    narrows the schema's ``required`` list to the sections a given document
-    type is expected to carry, so each extractor tool only forces the model
-    to populate the sections that document type actually contains.
-
-    Friction-notes warning: every entry in the per-type required list is a
-    license to fabricate when the document is silent. Pick what each document
-    type *carries*, not what would be nice to have.
-    """
-    schema = mortgage_data_schema()
-    schema["required"] = _required_sections_for(doc_type)
-    return {
-        "name": f"extract_{doc_type.value}",
-        "description": (
-            f"Extract structured mortgage data tailored to a {doc_type.value} "
-            "document. Emit null for any field not present in the document "
-            "instead of fabricating data. If a categorical value falls outside "
-            "the enum list, emit 'other' and populate the matching *_detail "
-            "field."
-        ),
-        "input_schema": schema,
-    }
-
-
-def flag_for_review() -> ToolDefinition:
-    """Return the escape-hatch tool the model calls when it cannot extract.
-
-    Registered alongside the doc-type-specific extractor for Exercise 2's
-    ``tool_choice="any"`` extraction pass. The presence of this second tool
-    is what makes ``"any"`` meaningful — with only one tool registered, the
-    API behaves the same as forced.
-    """
-    return {
-        "name": "flag_for_review",
-        "description": (
-            "Escalate a document for human review when reliable extraction is "
-            "not possible, providing a clear reason."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "reason": {
-                    "type": "string",
-                },
-            },
-            "required": ["reason"],
-        },
-    }
-
-
-def _required_sections_for(doc_type: DocumentType) -> list[str]:
-    """Which top-level sections must appear in the extractor's output.
-
-    A loan application document carries borrower, property, and loan details
-    together. An appraisal centres on the property. An income-verification
-    document identifies the borrower and reports their income; it typically
-    does not state the loan amount or describe the property.
-    """
-    if doc_type == DocumentType.LOAN_APPLICATION:
-        return ["borrower", "property", "loan"]
-    if doc_type == DocumentType.APPRAISAL:
-        return ["property"]
-    if doc_type == DocumentType.INCOME_VERIFICATION:
-        return ["borrower", "income"]
-    raise ValueError(f"Unsupported document type for extractor: {doc_type}")
-
-
-__all__ = [
-    "ToolDefinition",
-    "classify_document",
-    "doc_type_extractor",
-    "extract_mortgage_data",
-    "flag_for_review",
-]
+    found_names = [block.name for block in matches]
+    raise ExtractionError(
+        f"Expected tool {expected_name!r}, but received tool_use blocks {found_names}"
+    )
