@@ -1,32 +1,143 @@
-"""Contract-based intent router.
+"""Bridge between the MCP tool layer and the Anthropic Messages API.
 
-A small, deterministic resolver that maps a natural-language intent to the single correct tool.
-It exists to demonstrate that well-bounded tools can be disambiguated even when they share an
-input shape (``check_stock`` and ``process_return`` both take a product id). Priority order
-encodes the boundary clauses from the tool contracts.
+Two conversions live here:
+
+- :func:`anthropic_tool_schemas` turns the MCP server's registered tools into the
+  ``{name, description, input_schema}`` shape the Messages API expects — so the tool
+  descriptions and schemas have a single source of truth (the MCP server).
+- :func:`to_tool_result_block` maps a :class:`ToolResult` (MCP camelCase ``isError``) into a
+  Messages API ``tool_result`` content block (snake_case ``is_error``).
 """
 
 from __future__ import annotations
 
-# TODO: Encode the boundary clauses from your tool contracts as keyword lists, in priority order
-# (the first tool with a matching keyword wins). Order matters: more specific intents (shrinkage,
-# returns, pricing) should be checked before the general stock-availability keywords so a phrase
-# like "return this item" never resolves to check_stock.
-_INTENT_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
-    (
-        "flag_shrinkage",
-        ("shrinkage", "theft", "discrepancy", "unaccounted", "missing units", "lost units"),
-    ),
-    ("process_return", ("return", "refund", "send-back", "rma", "send back", "customer return", "return window")),
-    ("update_price", ("price", "set price", "change price", "new price", "markdown")),
-    ("check_stock", ("stock", "on hand", "how many", "available", "quantity", "inventory count")),
-]
+import asyncio
+import json
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+from inventory_agent.errors import ToolResult
 
 
-def route_intent(intent: str) -> str | None:
-    """Return the tool name that should handle ``intent``, or ``None`` if unmatched."""
-    text = intent.lower()
-    for tool, keywords in _INTENT_KEYWORDS:
-        if any(keyword in text for keyword in keywords):
-            return tool
-    return None
+def anthropic_tool_schemas(server: FastMCP) -> list[dict[str, Any]]:
+    """Convert the MCP server's tools into Anthropic Messages API tool schemas."""
+    # TODO: Ask the server for its registered tools and return one {name, description,
+    # input_schema} dict per tool — exactly the scoped tool set the model is allowed to see,
+    # nothing else. Note list_tools() is async; call it from this sync function with asyncio.run.
+    registered_tools = asyncio.run(server.list_tools())
+    return [
+        {
+            "name": tool.name,
+            "description": tool.description,
+            "input_schema": tool.inputSchema,
+        }
+        for tool in registered_tools
+    ]
+
+
+def to_tool_result_block(tool_use_id: str, result: ToolResult) -> dict[str, Any]:
+    """Build a Messages API ``tool_result`` content block from a :class:`ToolResult`.
+
+    The MCP layer uses camelCase ``isError``; the Messages API block uses snake_case
+    ``is_error``. The full structured envelope is serialized as the block's text content so the
+    agent sees the category and retryability.
+    """
+    return {
+        "type": "tool_result",
+        "tool_use_id": tool_use_id,
+        "is_error": result.is_error,
+        "content": json.dumps(result.to_wire()),
+    }
+
+
+=======
+
+
+"""Tool-distribution and tool_choice policy.
+
+Encodes two architectural decisions for the inventory agent:
+
+- **Distribution** — the agent is scoped to four tools, within the 4-5-per-agent guideline
+  (too many tools, e.g. 18 vs 4-5, degrades selection reliability).
+- **tool_choice** — each workflow maps to one of the three Messages API modes: forced single
+  tool, ``any`` (must call a tool), or ``auto`` (model decides).
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+from inventory_agent.bridge import anthropic_tool_schemas
+
+MAX_TOOLS_PER_AGENT = 5
+DEFAULT_MAX_TOKENS = 1024
+
+
+class Workflow(StrEnum):
+    """Retail workflows, each with a distinct tool_choice requirement."""
+
+    VERIFY_BEFORE_RETURN = "verify_before_return"  # force check_stock first
+    GUARANTEED_TOOL = "guaranteed_tool"  # any: must produce a structured tool call
+    OPEN_ENDED = "open_ended"  # auto: model decides
+
+
+def tool_choice_for(workflow: Workflow) -> dict[str, str]:
+    """Return the Messages API ``tool_choice`` payload for a workflow."""
+    # TODO: Map each workflow to its tool_choice payload. VERIFY_BEFORE_RETURN forces a single
+    # named tool ({"type": "tool", "name": ...}) so sequencing is guaranteed; GUARANTEED_TOOL
+    # uses {"type": "any"}; OPEN_ENDED uses {"type": "auto"}.
+    match workflow:
+        case Workflow.VERIFY_BEFORE_RETURN:
+            return {"type": "tool", "name": "check_stock"}
+        case Workflow.GUARANTEED_TOOL:
+            return {"type": "any"}
+        case Workflow.OPEN_ENDED:
+            return {"type": "auto"}
+
+
+def build_messages_request(
+    model: str,
+    messages: list[dict[str, Any]],
+    server: FastMCP,
+    workflow: Workflow,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+) -> dict[str, Any]:
+    """Assemble a well-formed Anthropic Messages API request for a workflow."""
+    # TODO: Assemble the request dict: model, max_tokens, messages, the scoped tool schemas
+    # (from anthropic_tool_schemas), and the tool_choice for this workflow.
+    return {
+        "model": model,
+        "max_tokens": max_tokens,
+        "messages": messages,
+        "tools": anthropic_tool_schemas(server),
+        "tool_choice": tool_choice_for(workflow),
+    }
+
+
+class ReturnWorkflowGuard:
+    """Enforces that ``check_stock`` is invoked before ``process_return``.
+
+    Demonstrates forced-selection ordering at the application layer: the first turn forces
+    ``check_stock`` (see ``Workflow.VERIFY_BEFORE_RETURN``), and this guard refuses a
+    ``process_return`` until a stock check has been recorded.
+    """
+
+    def __init__(self) -> None:
+        self._stock_checked = False
+
+    def record(self, tool_name: str) -> None:
+        # TODO: Remember when check_stock has run so the guard can release process_return.
+        if tool_name == "check_stock":
+            self._stock_checked = True
+
+    def can_run(self, tool_name: str) -> bool:
+        # TODO: Allow any tool except process_return, which is allowed only after check_stock
+        # has been recorded.
+        if tool_name == "process_return":
+            return self._stock_checked
+        return True
+
