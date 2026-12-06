@@ -1,421 +1,396 @@
 # =====================================================================
-# models.py
+# 02-memory-briefing/starter/supply_chain_risk/memory.py
 # =====================================================================
-"""Core data models for the supply-chain risk investigation system.
+"""Shared memory — a Chroma DB vector store all agents read from and write to.
 
-The `Claim` is the single structured intermediate representation that every
-source reader emits and every downstream step consumes. It carries provenance
-(`source`, `source_date`) and uncertainty (`confidence`) so attribution and
-temporal context survive synthesis. `ReaderResult` / `FailureContext` make
-errors values rather than exceptions at the source boundary.
+Claims from every source are embedded with a local sentence-transformers model
+(no API key, offline) so any step can semantically retrieve related claims
+across sources — the basis for corroboration and conflict detection. Provenance
+travels with each claim: the full `Claim` is serialized into metadata and
+reconstructed on retrieval, so source/date/confidence survive the round-trip.
+
+Production note: swap the local embedding function for a hosted embeddings
+provider (e.g. Voyage AI) without changing the interface.
 """
 from __future__ import annotations
 
-from datetime import date
-
-from pydantic import BaseModel, ConfigDict, Field
-
-
-class Claim(BaseModel):
-    """A single finding about a supplier, with its provenance.
-
-    `metric_id` groups claims that describe the same quantity (e.g. several
-    sources reporting on-time delivery). `value`/`unit` are populated for
-    numeric metrics so conflicts can be detected; qualitative findings leave
-    `value` as None. `needs_identifier`/`candidates` flag an ambiguous entity
-    match the reader refused to resolve heuristically.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    claim: str
-    evidence: str
-    source: str
-    source_date: date
-    confidence: float = Field(ge=0.0, le=1.0)
-    metric_id: str
-    value: float | None = None
-    unit: str | None = None
-    needs_identifier: bool = False
-    candidates: tuple[str, ...] = ()
-
-
-class FailureContext(BaseModel):
-    """Structured error context propagated when a source cannot be read.
-
-    Enables the coordinator to make an informed recovery decision instead of
-    aborting: it knows the failure type, what was attempted, any partial
-    results gathered before the failure, and alternative approaches.
-    """
-
-    failure_type: str
-    attempted: str
-    partial_results: list[Claim] = Field(default_factory=list)
-    alternatives: list[str] = Field(default_factory=list)
-
-
-class ReaderResult(BaseModel):
-    """The outcome of reading one source.
-
-    A successful read sets `ok=True` and carries `claims` (possibly empty — a
-    valid empty result). An access failure sets `ok=False` and populates
-    `error`; the two are deliberately distinguishable.
-    """
-
-    source: str
-    ok: bool
-    claims: list[Claim] = Field(default_factory=list)
-    error: FailureContext | None = None
-
-
-# =====================================================================
-# news.py
-# =====================================================================
-"""Live news-claim extraction via the Anthropic SDK.
-
-`read_news` accepts any `NewsExtractor`; in production this implementation calls
-Claude with a structured-output contract to convert article prose into claim
-dicts. Tests inject a recorded-fixture extractor instead, so the test suite runs
-offline — but the recorded fixtures were themselves produced by this same
-extraction task against real Claude.
-
-The prompt states the goal and the output contract; it does not prescribe
-step-by-step parsing. It names the target supplier so the model can flag — not
-silently resolve — an ambiguous entity match.
-"""
-from __future__ import annotations
-
-import json
-from pathlib import Path
+import hashlib
+import uuid
 from typing import Any
 
-MODEL = "claude-opus-4-8"
+import chromadb
+from chromadb.config import Settings
+from chromadb.utils import embedding_functions
 
-_CLAIM_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "properties": {
-        "claims": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "claim": {"type": "string"},
-                    "evidence": {"type": "string"},
-                    "source_date": {"type": "string", "format": "date"},
-                    "confidence": {"type": "number"},
-                    "metric_id": {"type": "string"},
-                    "needs_identifier": {"type": "boolean"},
-                    "candidates": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": [
-                    "claim",
-                    "evidence",
-                    "source_date",
-                    "confidence",
-                    "metric_id",
-                    "needs_identifier",
-                    "candidates",
-                ],
-            },
-        }
-    },
-    "required": ["claims"],
-}
+from .models import Claim
+
+EMBED_MODEL = "all-MiniLM-L6-v2"
+COLLECTION = "supply_chain_claims"
 
 
-def _system_prompt(supplier: str) -> str:
-    return (
-        "You extract supply-chain risk findings about a specific supplier from a "
-        "news article, as a structured claim-source mapping.\n\n"
-        f"Target supplier: {supplier!r}.\n\n"
-        "Output contract: return only claims that bear on the target supplier's "
-        "delivery, quality, or financial risk. Each claim carries the article's "
-        "publication date as source_date and a calibrated confidence in [0,1]. "
-        "If the article is unrelated to the target supplier, return an empty list. "
-        "If the article names the supplier ambiguously — multiple distinct entities "
-        "could be the subject — do NOT guess which one: emit the claim with "
-        "needs_identifier=true and list the candidate entity names, so a human can "
-        "supply an identifier. Choose a stable snake_case metric_id describing the "
-        "risk (e.g. port_disruption, supplier_financial_distress, field_quality_concern)."
-    )
+def _claim_id(claim: Claim) -> str:
+    key = f"{claim.source}|{claim.metric_id}|{claim.claim}"
+    return hashlib.sha1(key.encode()).hexdigest()
 
 
-class AnthropicNewsExtractor:
-    """Extracts claim dicts from article prose using the Anthropic SDK."""
+def _document(claim: Claim) -> str:
+    return f"{claim.claim} {claim.evidence}"
 
-    def __init__(self, supplier: str, client: Any | None = None) -> None:
-        self.supplier = supplier
-        if client is None:
-            import anthropic  # imported lazily so tests need no SDK credentials
 
-            client = anthropic.Anthropic()
-        self._client: Any = client
+class SharedMemory:
+    """A Chroma-backed store of claims with semantic cross-source retrieval."""
 
-    def extract(self, article_text: str) -> list[dict[str, object]]:
-        response = self._client.messages.create(
-            model=MODEL,
-            max_tokens=2048,
-            thinking={"type": "adaptive"},
-            system=self._system_prompt_for(),
-            output_config={"format": {"type": "json_schema", "schema": _CLAIM_SCHEMA}},
-            messages=[{"role": "user", "content": article_text}],
+    def __init__(self, embedding_model: str = EMBED_MODEL) -> None:
+        self._client = chromadb.EphemeralClient(settings=Settings(anonymized_telemetry=False))
+        embed: Any = embedding_functions.SentenceTransformerEmbeddingFunction(
+            model_name=embedding_model
         )
-        text = next(b.text for b in response.content if b.type == "text")
-        payload: dict[str, Any] = json.loads(text)
-        return list(payload["claims"])
+        # Unique name per instance: EphemeralClient caches one system per process,
+        # so a fixed collection name would collide across SharedMemory instances.
+        self._collection: Any = self._client.create_collection(
+            name=f"{COLLECTION}_{uuid.uuid4().hex}", embedding_function=embed
+        )
 
-    def _system_prompt_for(self) -> str:
-        return _system_prompt(self.supplier)
+    def add_claims(self, claims: list[Claim]) -> None:
+        """Upsert claims; embeds claim+evidence, stores provenance as metadata."""
+        if not claims:
+            return
+        ids: list[str] = []
+        docs: list[str] = []
+        metas: list[dict[str, str | float]] = []
+        for c in claims:
+            ids.append(_claim_id(c))
+            docs.append(_document(c))
+            metas.append(
+                {
+                    "source": c.source,
+                    "metric_id": c.metric_id,
+                    "source_date": c.source_date.isoformat(),
+                    "confidence": c.confidence,
+                    "claim_json": c.model_dump_json(),
+                }
+            )
+        self._collection.upsert(ids=ids, documents=docs, metadatas=metas)
 
+    def _hydrate(self, metadatas: Any) -> list[Claim]:
+        return [Claim.model_validate_json(str(m["claim_json"])) for m in metadatas]
 
-class RecordedNewsExtractor:
-    """Replays recorded extraction output keyed by article text.
+    def search(self, query: str, k: int = 5) -> list[Claim]:
+        """Return the k claims most semantically similar to `query`."""
+        n = min(k, max(1, self._collection.count()))
+        res = self._collection.query(query_texts=[query], n_results=n)
+        metas = res["metadatas"][0] if res["metadatas"] else []
+        return self._hydrate(metas)
 
-    Lets the CLI run offline against the stored fixtures (themselves produced by
-    `AnthropicNewsExtractor` against real Claude). Same interface as the live
-    extractor, so `read_news` is agnostic to which one it gets.
-    """
+    def related_to(self, claim: Claim, k: int = 5) -> list[Claim]:
+        """Return claims similar to `claim`, excluding the claim itself."""
+        own_id = _claim_id(claim)
+        n = min(k + 1, max(1, self._collection.count()))
+        res = self._collection.query(query_texts=[_document(claim)], n_results=n)
+        ids = res["ids"][0] if res["ids"] else []
+        metas = res["metadatas"][0] if res["metadatas"] else []
+        kept = [m for cid, m in zip(ids, metas, strict=True) if cid != own_id]
+        return self._hydrate(kept[:k])
 
-    def __init__(self, news_dir: str | Path, fixture_dir: str | Path) -> None:
-        news_dir, fixture_dir = Path(news_dir), Path(fixture_dir)
-        self._by_text: dict[str, list[dict[str, object]]] = {}
-        for article in news_dir.glob("*.txt"):
-            fixture = fixture_dir / f"{article.stem}.json"
-            if fixture.exists():
-                self._by_text[article.read_text().strip()] = json.loads(fixture.read_text())
-
-    def extract(self, article_text: str) -> list[dict[str, object]]:
-        return self._by_text.get(article_text.strip(), [])
+    def count(self) -> int:
+        return int(self._collection.count())
 
 
 # =====================================================================
-# readers.py
+# 02-memory-briefing/starter/supply_chain_risk/synthesis.py
 # =====================================================================
-"""Source readers — adapters over differently-shaped evidence sources that all
-converge on the same `Claim` representation.
+"""Synthesis — turn provenance-carrying claims into an executive briefing.
 
-- `read_audit`     : structured supplier-audit JSON
-- `read_logistics` : semi-structured shipment CSV (metrics derived from rows)
-- `read_quality`   : internal quality records in SQLite
-- `read_news`      : unstructured prose, extracted via a `NewsExtractor`
-                     (the Anthropic SDK at runtime, a recorded fixture in tests)
+The synthesis is deterministic Python (not an LLM call), so provenance
+preservation and conflict annotation are *guaranteed*, not merely prompted:
 
-Readers return `ReaderResult` — errors are values, not exceptions — so a single
-unreadable source never aborts the investigation.
+- claims are grouped by the metric they describe (with shared-memory retrieval
+  catching near-duplicate metric ids);
+- each group is classified Well-Established / Contested / Incomplete;
+- conflicts are **annotated, not arbitrated** — every conflicting value is kept
+  with its source and date, and no single/averaged value is emitted;
+- each finding carries a coverage annotation and an escalation flag driven by
+  explicit criteria (never by model confidence or sentiment).
 """
 from __future__ import annotations
 
-import csv
-import json
-import sqlite3
-from datetime import date
-from pathlib import Path
-from typing import Protocol
+from dataclasses import dataclass, field
 
-from .models import Claim, FailureContext, ReaderResult
+from .memory import SharedMemory, _claim_id
+from .models import Claim
 
-AUDIT = "supplier_audit"
+WELL_ESTABLISHED = "Well-Established"
+CONTESTED = "Contested"
+INCOMPLETE = "Incomplete"
+SECTIONS = (WELL_ESTABLISHED, CONTESTED, INCOMPLETE)
+
+REL_TOL = 0.10  # values within 10% are treated as agreeing
+
+# Metrics the investigation always tries to assess; a tracked metric with no
+# usable source is reported as Incomplete (a coverage gap, not a fabricated one).
+TRACKED_METRICS = (
+    "on_time_delivery_rate",
+    "defect_rate_ppm",
+    "average_lead_time_days",
+    "production_capacity_utilization",
+)
+# Metrics whose contested/incomplete state warrants human escalation.
+HIGH_IMPACT = frozenset(
+    {"on_time_delivery_rate", "defect_rate_ppm", "production_capacity_utilization"}
+)
 LOGISTICS = "logistics"
-QUALITY = "internal_quality"
 NEWS = "industry_news"
 
 
-def read_audit(path: str | Path) -> ReaderResult:
-    """Parse the structured supplier audit JSON into Claims."""
-    path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=AUDIT,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["request the audit report from the supplier"],
-            ),
-        )
-    doc = json.loads(path.read_text())
-    report_date = date.fromisoformat(doc["report_date"])
-    claims = [
-        Claim(
-            claim=m["statement"],
-            evidence=f"{m['label']}: {m['value']} {m['unit']} ({doc['period']})",
-            source=AUDIT,
-            source_date=report_date,
-            confidence=0.9,
-            metric_id=m["metric_id"],
-            value=float(m["value"]),
-            unit=m["unit"],
-        )
-        for m in doc["metrics"]
-    ]
-    return ReaderResult(source=AUDIT, ok=True, claims=claims)
+def _tokens(metric_id: str) -> set[str]:
+    return set(metric_id.split("_"))
 
 
-def _logistics_claims(rows: list[dict[str, str]]) -> list[Claim]:
-    collection = max(date.fromisoformat(r["collection_date"]) for r in rows)
-    on_time = sum(1 for r in rows if r["on_time"].strip().lower() == "true")
-    on_time_rate = round(100.0 * on_time / len(rows), 1)
-    avg_lead = round(sum(int(r["lead_time_days"]) for r in rows) / len(rows), 1)
-    late = len(rows) - on_time
-    return [
-        Claim(
-            claim=f"On-time delivery measured {on_time_rate}% across {len(rows)} shipments.",
-            evidence=f"{on_time}/{len(rows)} shipments delivered on or before the promised date.",
-            source=LOGISTICS,
-            source_date=collection,
-            confidence=0.85,
-            metric_id="on_time_delivery_rate",
-            value=on_time_rate,
-            unit="percent",
-        ),
-        Claim(
-            claim=f"Average lead time was {avg_lead} days across {len(rows)} shipments.",
-            evidence=f"Mean of lead_time_days over {len(rows)} Q1 shipment records.",
-            source=LOGISTICS,
-            source_date=collection,
-            confidence=0.85,
-            metric_id="average_lead_time_days",
-            value=avg_lead,
-            unit="days",
-        ),
-        Claim(
-            claim=f"{late} of {len(rows)} shipments were late this quarter.",
-            evidence=f"Count of rows with on_time=false over {len(rows)} shipment records.",
-            source=LOGISTICS,
-            source_date=collection,
-            confidence=0.85,
-            metric_id="late_shipment_count",
-            value=float(late),
-            unit="shipments",
-        ),
-    ]
+@dataclass
+class MetricGroup:
+    metric_id: str
+    claims: list[Claim]
 
 
-# Metrics only this source provides — used to report a coverage gap when it fails.
-LOGISTICS_EXCLUSIVE_METRICS = ("late_shipment_count",)
+def group_by_metric(claims: list[Claim], memory: SharedMemory | None = None) -> list[MetricGroup]:
+    """Cluster claims describing the same metric.
 
-
-def read_logistics(path: str | Path, *, fail_after: int | None = None) -> ReaderResult:
-    """Derive delivery metrics from the semi-structured shipment CSV.
-
-    `fail_after` simulates a source timeout after reading that many rows: the
-    reader returns `ok=False` with a `FailureContext` carrying the partial
-    results gathered before the failure — it does not raise.
+    Claims with an identical metric_id always group together. When `memory` is
+    given, near-duplicate metric ids (different strings, same concept) are merged
+    too: two claims unify if shared-memory retrieval ranks them as neighbours and
+    their metric ids share at least two tokens (e.g. defect_rate / defect_rate_ppm).
     """
-    path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=LOGISTICS,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["pull the shipment extract from the 3PL portal"],
-            ),
-        )
-    with path.open(newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    if not rows:
-        return ReaderResult(source=LOGISTICS, ok=True, claims=[])
+    parent = list(range(len(claims)))
 
-    if fail_after is not None and len(rows) > fail_after:
-        partial = _logistics_claims(rows[:fail_after])
-        return ReaderResult(
-            source=LOGISTICS,
-            ok=False,
-            error=FailureContext(
-                failure_type="timeout",
-                attempted=f"read {path} (fail_after={fail_after})",
-                partial_results=partial,
-                alternatives=["retry with a larger timeout or pull an incremental extract"],
-            ),
-        )
-    return ReaderResult(source=LOGISTICS, ok=True, claims=_logistics_claims(rows))
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
 
+    def union(i: int, j: int) -> None:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[max(ri, rj)] = min(ri, rj)
 
-def read_quality(path: str | Path) -> ReaderResult:
-    """Read internal quality records from SQLite."""
-    path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=QUALITY,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["query the incoming-inspection database directly"],
-            ),
-        )
-    conn = sqlite3.connect(path)
-    try:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT metric_id, label, value, unit, recorded_date, statement "
-            "FROM quality_metrics"
-        ).fetchall()
-    finally:
-        conn.close()
-    claims = [
-        Claim(
-            claim=r["statement"],
-            evidence=f"{r['label']}: {r['value']} {r['unit']}",
-            source=QUALITY,
-            source_date=date.fromisoformat(r["recorded_date"]),
-            confidence=0.88,
-            metric_id=r["metric_id"],
-            value=float(r["value"]),
-            unit=r["unit"],
-        )
-        for r in rows
-    ]
-    return ReaderResult(source=QUALITY, ok=True, claims=claims)
+    by_metric: dict[str, list[int]] = {}
+    for i, c in enumerate(claims):
+        by_metric.setdefault(c.metric_id, []).append(i)
+    for idxs in by_metric.values():
+        for j in idxs[1:]:
+            union(idxs[0], j)
+
+    if memory is not None:
+        index_by_id = {_claim_id(c): i for i, c in enumerate(claims)}
+        for i, c in enumerate(claims):
+            for r in memory.related_to(c, k=3):
+                if r.metric_id == c.metric_id:
+                    continue
+                if len(_tokens(r.metric_id) & _tokens(c.metric_id)) >= 2:
+                    jdx = index_by_id.get(_claim_id(r))
+                    if jdx is not None:
+                        union(i, jdx)
+
+    clusters: dict[int, list[Claim]] = {}
+    for i, c in enumerate(claims):
+        clusters.setdefault(find(i), []).append(c)
+
+    groups: list[MetricGroup] = []
+    for members in clusters.values():
+        counts: dict[str, int] = {}
+        for c in members:
+            counts[c.metric_id] = counts.get(c.metric_id, 0) + 1
+        canonical = sorted(counts, key=lambda m: (-counts[m], m))[0]
+        groups.append(MetricGroup(metric_id=canonical, claims=members))
+    groups.sort(key=lambda g: g.metric_id)
+    return groups
 
 
-class NewsExtractor(Protocol):
-    """Extracts structured claim dicts from one article's prose.
+@dataclass
+class Finding:
+    metric_id: str
+    classification: str
+    claims: list[Claim]
+    coverage: str
+    escalate: bool
+    escalation_reason: str = ""
 
-    Implemented by `AnthropicNewsExtractor` (live SDK call) at runtime and by a
-    recorded-fixture extractor in tests. Returns a list of raw claim dicts
-    matching the `Claim` field names (plus `needs_identifier`/`candidates`).
+    @property
+    def sources(self) -> list[str]:
+        seen: list[str] = []
+        for c in self.claims:
+            if c.source not in seen:
+                seen.append(c.source)
+        return seen
+
+
+def _source_values(claims: list[Claim]) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for c in claims:
+        if c.value is not None and c.source not in values:
+            values[c.source] = c.value
+    return values
+
+
+def _disagree(values: list[float]) -> bool:
+    lo, hi = min(values), max(values)
+    denom = max(abs(lo), abs(hi), 1e-9)
+    return (hi - lo) / denom > REL_TOL
+
+
+def _classify(group: MetricGroup) -> tuple[str, str]:
+    """Return (classification, coverage_badge) for a present metric group."""
+    n_sources = len({c.source for c in group.claims})
+    values = _source_values(group.claims)
+    if len(values) >= 2 and _disagree(list(values.values())):
+        return CONTESTED, f"{n_sources} sources, conflicting"
+    if n_sources >= 2:
+        return WELL_ESTABLISHED, f"corroborated across {n_sources} sources"
+    return WELL_ESTABLISHED, "single source only"
+
+
+def _escalation(metric_id: str, classification: str, claims: list[Claim]) -> tuple[bool, str]:
+    """Explicit escalation criteria — never confidence/sentiment.
+
+    Few-shot intent:
+      on_time_delivery_rate Contested (high-impact) -> escalate
+      defect_rate_ppm Well-Established               -> do not escalate
+      production_capacity_utilization Incomplete     -> escalate (high-impact gap)
+      supplier_financial_distress needs_identifier   -> escalate for clarification
     """
+    if any(c.needs_identifier for c in claims):
+        return True, "ambiguous supplier identity — request an identifier"
+    if metric_id in HIGH_IMPACT and classification == CONTESTED:
+        return True, "high-impact metric is contested across sources"
+    if metric_id in HIGH_IMPACT and classification == INCOMPLETE:
+        return True, "high-impact metric has no usable source"
+    return False, ""
 
-    def extract(self, article_text: str) -> list[dict[str, object]]: ...
+
+@dataclass
+class Briefing:
+    supplier: str
+    findings: list[Finding] = field(default_factory=list)
+    unavailable_sources: list[str] = field(default_factory=list)
+
+    def section(self, name: str) -> list[Finding]:
+        return [f for f in self.findings if f.classification == name]
+
+    @property
+    def escalations(self) -> list[Finding]:
+        return [f for f in self.findings if f.escalate]
+
+    def render(self) -> str:
+        lines = [f"# Supply Chain Risk Briefing — {self.supplier}", ""]
+        if self.unavailable_sources:
+            lines.append(f"> Sources unavailable: {', '.join(self.unavailable_sources)}")
+            lines.append("")
+        for name in SECTIONS:
+            lines.append(f"## {name}")
+            findings = self.section(name)
+            if not findings:
+                lines.append("_none_")
+                lines.append("")
+                continue
+            for f in findings:
+                lines.extend(_render_finding(f))
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
 
 
-def read_news(path: str | Path, extractor: NewsExtractor) -> ReaderResult:
-    """Extract Claims from an unstructured news article via `extractor`.
+def _render_finding(f: Finding) -> list[str]:
+    flag = "  ⚠️ ESCALATE" if f.escalate else ""
+    out = [f"### {f.metric_id}  _[{f.coverage}]_{flag}"]
+    if f.escalate:
+        out.append(f"- escalation: {f.escalation_reason}")
 
-    A readable article that yields no supplier-relevant claims returns
-    `ok=True, claims=[]` (a valid empty result), distinct from a missing file
-    (`ok=False`). When the extractor surfaces an ambiguous entity match, the
-    resulting Claim carries `needs_identifier=True` and the candidate list —
-    the reader does not pick one heuristically.
+    if f.classification == INCOMPLETE:
+        out.append(f"- {f.coverage}")
+        out.append("")
+        return out
+
+    # Cross-source comparison as a structured list (annotate, don't arbitrate).
+    numeric = [c for c in f.claims if c.value is not None]
+    if numeric:
+        out.append("- Reported values by source:")
+        for c in numeric:
+            unit = f" {c.unit}" if c.unit else ""
+            out.append(f"    - {c.value}{unit} — {c.source} (as of {c.source_date})")
+
+    # Logistics data rendered as a Markdown table.
+    logistics = [c for c in f.claims if c.source == LOGISTICS and c.value is not None]
+    if logistics:
+        out.append("")
+        out.append("| Metric | Value | As of | Source |")
+        out.append("| --- | --- | --- | --- |")
+        for c in logistics:
+            unit = f" {c.unit}" if c.unit else ""
+            out.append(f"| {c.metric_id} | {c.value}{unit} | {c.source_date} | {c.source} |")
+
+    # News findings rendered as prose.
+    news = [c for c in f.claims if c.source == NEWS]
+    for c in news:
+        out.append(f"> {c.claim} ({c.source}, {c.source_date})")
+
+    out.append("")
+    return out
+
+
+def build_briefing(
+    supplier: str,
+    claims: list[Claim],
+    memory: SharedMemory | None = None,
+    *,
+    tracked_metrics: tuple[str, ...] = TRACKED_METRICS,
+    unavailable: dict[str, str] | None = None,
+    unavailable_sources: list[str] | None = None,
+) -> Briefing:
+    """Assemble the coverage-tagged briefing.
+
+    `unavailable` maps a metric_id to a failure reason (from a source that could
+    not be read) so its metric is reported under Incomplete with that context.
     """
-    path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=NEWS,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["re-fetch the article from the news source"],
-            ),
+    unavailable = unavailable or {}
+    groups = group_by_metric(claims, memory)
+    findings: list[Finding] = []
+    present: set[str] = set()
+
+    for g in groups:
+        present.add(g.metric_id)
+        classification, coverage = _classify(g)
+        escalate, reason = _escalation(g.metric_id, classification, g.claims)
+        findings.append(
+            Finding(
+                metric_id=g.metric_id,
+                classification=classification,
+                claims=g.claims,
+                coverage=coverage,
+                escalate=escalate,
+                escalation_reason=reason,
+            )
         )
-    raw = extractor.extract(path.read_text())
-    claims = [
-        Claim(
-            claim=str(d["claim"]),
-            evidence=str(d["evidence"]),
-            source=NEWS,
-            source_date=date.fromisoformat(str(d["source_date"])),
-            confidence=float(d["confidence"]),  # type: ignore[arg-type]
-            metric_id=str(d["metric_id"]),
-            needs_identifier=bool(d.get("needs_identifier", False)),
-            candidates=tuple(d.get("candidates", []) or ()),  # type: ignore[arg-type]
+
+    # Incomplete: tracked metrics with no usable source, and metrics whose source
+    # failed (access failure -> coverage gap, distinct from a valid empty result).
+    incomplete_ids = {m for m in tracked_metrics if m not in present}
+    incomplete_ids |= {m for m in unavailable if m not in present}
+    for metric_id in sorted(incomplete_ids):
+        reason = unavailable.get(metric_id, "no source reported this metric")
+        escalate, esc_reason = _escalation(metric_id, INCOMPLETE, [])
+        findings.append(
+            Finding(
+                metric_id=metric_id,
+                classification=INCOMPLETE,
+                claims=[],
+                coverage=f"missing source: {reason}",
+                escalate=escalate,
+                escalation_reason=esc_reason,
+            )
         )
-        for d in raw
-    ]
-    return ReaderResult(source=NEWS, ok=True, claims=claims)
+
+    findings.sort(key=lambda f: (SECTIONS.index(f.classification), f.metric_id))
+    return Briefing(
+        supplier=supplier,
+        findings=findings,
+        unavailable_sources=unavailable_sources or [],
+    )
