@@ -1,346 +1,184 @@
 # ============================================================================
-# FILE 1: mcp_governance/decision.py
+# FILE 1: mcp_governance/audit.py
 # ============================================================================
-"""Build-vs-reuse decision engine and the tool-description quality linter.
+"""The **audit trail** (enterprise decision #4) and the **gateway** every governed tool
+call passes through (decision #3).
 
-The decision framework makes the community-vs-custom call defensible:
-proprietary or PII-bearing data must live in a server the team controls (custom); a mature
-community server covering a generic, low-customization need should be reused.
-
-The linter checks that a tool description keeps an agent from preferring a generic built-in
-tool, by scoring it for the three fallback-resistant elements the contracts carry.
+Every MCP tool call routed through :class:`AuditedToolRunner` produces exactly one
+append-only :class:`AuditEntry` carrying the *scope* (the identity boundary), the server,
+the tool, the caller, an argument **digest** (never raw PII/credentials), and the outcome.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-from enum import StrEnum
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict
 
-from mcp_governance.config import INTEGRATION_NEEDS_PATH
+from mcp_governance.scoping import Scope
 
-
-class Level(StrEnum):
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
+if TYPE_CHECKING:
+    from mcp_governance.bridge import Bridge
 
 
-class Choice(StrEnum):
-    COMMUNITY = "community"
-    CUSTOM = "custom"
+class Clock(Protocol):
+    """Injected so audit timestamps are deterministic in tests."""
+
+    def now(self) -> str: ...
 
 
-class IntegrationNeed(BaseModel):
-    """One integration the team must decide how to satisfy."""
-
-    name: str
-    proprietary_data: bool
-    community_server_exists: bool
-    handles_pii: bool
-    customization: Level
-    maintenance_capacity: Level
-    expected: Choice | None = None  # documented expectation for the committed matrix
+class SystemClock:
+    def now(self) -> str:
+        return datetime.now(UTC).isoformat()
 
 
-class Recommendation(BaseModel):
-    need: str
-    recommendation: Choice
-    rationale: str
-    deciding_factors: list[str] = Field(default_factory=list)
+class FixedClock:
+    """Monotonic, deterministic clock for tests."""
+
+    def __init__(self, start: int = 0) -> None:
+        self._t = start
+
+    def now(self) -> str:
+        value = f"1970-01-01T00:00:{self._t:02d}+00:00"
+        self._t += 1
+        return value
 
 
-def decide(need: IntegrationNeed) -> Recommendation:
-    """Apply the build-vs-reuse framework. Rules are evaluated in priority order; the first
-    that fires sets the recommendation and names the deciding factor."""
-    factors: list[str] = []
-
-    if need.proprietary_data or need.handles_pii:
-        if need.proprietary_data:
-            factors.append("proprietary_data")
-        if need.handles_pii:
-            factors.append("handles_pii")
-        return Recommendation(
-            need=need.name,
-            recommendation=Choice.CUSTOM,
-            rationale=(
-                "Use a custom server because proprietary or PII-bearing data requires "
-                "team-controlled access boundaries rather than a community server."
-            ),
-            deciding_factors=factors,
-        )
-
-    if not need.community_server_exists:
-        return Recommendation(
-            need=need.name,
-            recommendation=Choice.CUSTOM,
-            rationale=(
-                "Use a custom server because no community server exists for this integration."
-            ),
-            deciding_factors=["no_community_server"],
-        )
-
-    if need.customization is Level.HIGH:
-        return Recommendation(
-            need=need.name,
-            recommendation=Choice.CUSTOM,
-            rationale=(
-                "Use a custom server because high customization makes maintaining a tailored "
-                "server cleaner than adapting an existing community option."
-            ),
-            deciding_factors=["high_customization"],
-        )
-
-    return Recommendation(
-        need=need.name,
-        recommendation=Choice.COMMUNITY,
-        rationale=(
-            "Reuse a community server since it exists, data is non-proprietary without PII, "
-            "and customization needs are low or medium."
-        ),
-        deciding_factors=["community_server_exists", "low_or_medium_customization"],
-    )
+def arg_digest(args: dict[str, Any]) -> str:
+    """A stable SHA-256 digest of tool arguments. Identical args -> identical digest;
+    raw values (e.g. a claim_id) never appear in cleartext in the audit entry."""
+    # TODO (LO-6 audit trail): return a stable SHA-256 hex digest of `args` so identical
+    #   args produce an identical digest and a raw claim_id/policy_id NEVER lands in the
+    #   trail in cleartext. Hash a canonical JSON encoding (sort_keys=True, compact
+    #   separators, default=str) so dict ordering doesn't change the digest.
+    canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def load_integration_needs(path: Path = INTEGRATION_NEEDS_PATH) -> list[IntegrationNeed]:
-    return [IntegrationNeed.model_validate(r) for r in json.loads(path.read_text())]
+class AuditEntry(BaseModel):
+    """One immutable audit record."""
+
+    model_config = ConfigDict(frozen=True)
+
+    timestamp: str
+    server: str
+    scope: Scope
+    tool: str
+    caller_identity: str
+    arg_digest: str
+    outcome: str  # "ok" | "error"
 
 
-def decision_matrix(needs: list[IntegrationNeed] | None = None) -> list[Recommendation]:
-    return [decide(n) for n in (needs if needs is not None else load_integration_needs())]
+class AuditTrail:
+    """Append-only, inspectable log. There is no public mutate or delete API."""
 
+    def __init__(self) -> None:
+        self._entries: list[AuditEntry] = []
 
-# ------------------------------------------------------------------- description linter
-
-
-class DescriptionScore(BaseModel):
-    score: int
-    max_score: int = 3
-    missing: list[str] = Field(default_factory=list)
+    def record(self, entry: AuditEntry) -> None:
+        # TODO (LO-6 audit trail): append `entry`. The trail is APPEND-ONLY -- this is the
+        #   only way entries enter it, and there is deliberately no mutate/delete API, so a
+        #   compliance log can never be quietly edited after the fact.
+        self._entries.append(entry)
 
     @property
-    def passes(self) -> bool:
-        return self.score == self.max_score
+    def entries(self) -> tuple[AuditEntry, ...]:
+        return tuple(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def to_json(self) -> str:
+        return json.dumps([e.model_dump() for e in self._entries], indent=2)
+
+    def append_to_file(self, path: Path) -> None:
+        """Persist the trail for later compliance review (JSON array on disk)."""
+        existing: list[dict[str, Any]] = []
+        if path.exists():
+            existing = json.loads(path.read_text())
+        existing.extend(e.model_dump() for e in self._entries)
+        path.write_text(json.dumps(existing, indent=2))
+
+    @staticmethod
+    def load_file(path: Path) -> list[AuditEntry]:
+        if not path.exists():
+            return []
+        return [AuditEntry.model_validate(r) for r in json.loads(path.read_text())]
 
 
-def lint_description(text: str) -> DescriptionScore:
-    """Score a tool description for the three built-in-fallback-resistant qualities."""
-    lowered = text.lower()
-    checks = {
-        "when_to_use": "use this when" in lowered,
-        "builtin_differentiation": "instead of" in lowered,
-        "concrete_example": "example:" in lowered,
-    }
-    missing = [element for element, found in checks.items() if not found]
-    score = sum(1 for found in checks.values() if found)
-    return DescriptionScore(score=score, missing=missing)
+class AuditedToolRunner:
+    """The gateway: dispatch a tool call and record exactly one audit entry for it."""
 
+    def __init__(
+        self,
+        bridge: Bridge,
+        trail: AuditTrail,
+        clock: Clock | None = None,
+        caller_identity: str = "unknown",
+    ) -> None:
+        self._bridge = bridge
+        self._trail = trail
+        self._clock = clock or SystemClock()
+        self._caller = caller_identity
 
-# ============================================================================
-# FILE 2: mcp_governance/contracts.py
-# ============================================================================
-"""Tool contracts -- the single source of truth for every MCP tool description.
+    def run(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        # TODO (LO-6 gateway): EVERY governed tool call passes through here. Steps:
+        #   1. digest = arg_digest(args)  (never store raw args)
+        #   2. resolve server + scope from the bridge (server_for / scope_for)
+        #   3. dispatch the call via self._bridge.dispatch(name, args); outcome is "error"
+        #      if result.get("is_error") else "ok"
+        #   4. CATCH any exception into a structured error result (never let a tool crash
+        #      the loop -- Graceful Tool Failure), outcome "error"
+        #   5. record EXACTLY ONE AuditEntry (timestamp from self._clock.now(), the scope as
+        #      the identity boundary, the digest, the caller, the outcome)
+        #   6. return the result dict
+        digest = arg_digest(args)
+        server = self._bridge.server_for(name)
+        scope = self._bridge.scope_for(name)
+        try:
+            result = self._bridge.dispatch(name, args)
+            outcome = "error" if result.get("is_error") else "ok"
+        except Exception as exc:
+            result = {
+                "found": False,
+                "is_error": True,
+                "error_category": "exception",
+                "reason": str(exc),
+            }
+            outcome = "error"
 
-Each description is engineered to resist one failure mode: an agent defaulting to a generic
-built-in (web search, file grep) instead of the authoritative custom tool. Every contract
-therefore carries the three fallback-resistant elements the linter checks for:
-
-1. an explicit **"Use this when ..."** trigger,
-2. explicit **differentiation** from the generic built-in ("Use this instead of ..."),
-3. a concrete **Example:** invocation.
-
-``render()`` is what gets registered as the tool's wire description in *both* the FastMCP
-server and the Anthropic bridge -- never restated in the system prompt.
-"""
-
-from __future__ import annotations
-
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class ToolContract:
-    name: str
-    summary: str
-    when_to_use: str
-    instead_of: str
-    example: str
-
-    def render(self) -> str:
-        return (
-            f"{self.summary}\n"
-            f"Use this when {self.when_to_use}\n"
-            f"{self.instead_of}\n"
-            f"Example: {self.example}"
+        self._trail.record(
+            AuditEntry(
+                timestamp=self._clock.now(),
+                server=server,
+                scope=scope,
+                tool=name,
+                caller_identity=self._caller,
+                arg_digest=digest,
+                outcome=outcome,
+            )
         )
-
-
-CONTRACTS: dict[str, ToolContract] = {
-    "get_claim": ToolContract(
-        name="get_claim",
-        summary="Retrieve full details for a single claim record by ID from the claims system of record.",
-        when_to_use="you have a specific claim ID (such as CLM-10001) and need its status, amount, or metadata.",
-        instead_of="Use this instead of grep or general search because claim records live in the authoritative claims store.",
-        example='get_claim(claim_id="CLM-10001")',
-    ),
-    "search_claims": ToolContract(
-        name="search_claims",
-        summary="Query matching claim records by optional workflow status and minimum claim amount.",
-        when_to_use="you need to filter or find claims matching criteria like status or minimum dollar amount.",
-        instead_of="Use this instead of text search or file scanning because structured claim queries require the claims database.",
-        example='search_claims(status="under_review", min_amount=5000.0)',
-    ),
-    "lookup_policy": ToolContract(
-        name="lookup_policy",
-        summary="Fetch policy coverage details and terms by policy ID from the policy system of record.",
-        when_to_use="you have a policy ID and need coverage limits, terms, or policy status.",
-        instead_of="Use this instead of web search or guessing policy terms because policy records are authoritative here.",
-        example='lookup_policy(policy_id="POL-5001")',
-    ),
-}
+        return result
 
 
 # ============================================================================
-# FILE 3: mcp_governance/servers.py
+# FILE 2: mcp_governance/bridge.py
 # ============================================================================
-"""The two **custom** MCP servers the registry declares: ``claims-database`` and
-``policy-lookup``.
+"""The bridge between the governed FastMCP servers and the Anthropic tool-use loop.
 
-These are real FastMCP servers. Each tool is a thin wrapper over the service layer, and
-its description comes from :data:`~mcp_governance.contracts.CONTRACTS` so descriptions stay
-the single source of truth. ``claims-database`` also exposes the ``claims://schema``
-resource. The tool *functions* (``call_get_claim`` etc.) are module-level so the
-bridge can dispatch to the exact same logic the server registers.
+In a live Claude Code session the MCP client connects to each server over stdio, discovers
+their tools, and presents them to the model. Here we do the same thing **in-process**: we
+read each server's registered tools (descriptions + JSON schemas come straight from the
+FastMCP registration, so they stay the single source of truth) and expose them as Anthropic
+``tools`` definitions, dispatching calls back to the shared service logic. The bridge is the
+in-process equivalent of what Claude Code's MCP client does over stdio.
 
-The project ``.mcp.json`` points at this module: ``python -m mcp_governance.servers claims``
-runs the claims server over stdio; ``... policy`` runs the policy server.
-
-FastMCP and MCP Resources come from the ``mcp`` SDK (``from mcp.server.fastmcp import
-FastMCP``, ``@server.tool``, ``@server.resource(uri)``) -- they are NOT in the Anthropic
-cookbook, whose example servers hand-roll JSON-RPC and are tool-only. Use the SDK.
-"""
-
-from __future__ import annotations
-
-import json
-import sys
-from typing import Any
-
-from mcp.server.fastmcp import FastMCP
-
-from mcp_governance.contracts import CONTRACTS
-from mcp_governance.models import Claim
-from mcp_governance.schema import build_schema_catalog
-from mcp_governance.services import ClaimsService, PolicyService
-
-CLAIMS_TOOLS = frozenset({"get_claim", "search_claims"})
-POLICY_TOOLS = frozenset({"lookup_policy"})
-SCHEMA_RESOURCE_URI = "claims://schema"
-
-
-def _not_found(kind: str, identifier: str) -> dict[str, Any]:
-    """Graceful Tool Failure: a structured error result, never a raised exception."""
-    return {
-        "found": False,
-        "is_error": True,
-        "error_category": "not_found",
-        "reason": f"{kind} '{identifier}' was not found",
-    }
-
-
-def _claim_wire(claim: Claim) -> dict[str, Any]:
-    return {"found": True, "is_error": False, **claim.model_dump()}
-
-
-# --- tool implementations (shared by the FastMCP servers and the bridge) ------
-
-
-def call_get_claim(svc: ClaimsService, claim_id: str) -> dict[str, Any]:
-    claim = svc.get_claim(claim_id)
-    return _claim_wire(claim) if claim is not None else _not_found("claim", claim_id)
-
-
-def call_search_claims(
-    svc: ClaimsService, status: str | None = None, min_amount: float | None = None
-) -> dict[str, Any]:
-    matches = svc.search_claims(status=status, min_amount=min_amount)
-    return {
-        "found": True,
-        "is_error": False,
-        "count": len(matches),
-        "claims": [c.model_dump() for c in matches],
-    }
-
-
-def call_lookup_policy(svc: PolicyService, policy_id: str) -> dict[str, Any]:
-    policy = svc.lookup_policy(policy_id)
-    if policy is None:
-        return _not_found("policy", policy_id)
-    return {"found": True, "is_error": False, **policy.model_dump()}
-
-
-# --- server construction -----------------------------------------------------------
-
-
-def build_claims_server(service: ClaimsService | None = None) -> FastMCP:
-    """The ``claims-database`` server: two tools + the ``claims://schema`` resource."""
-    svc = service or ClaimsService.from_dir()
-    server = FastMCP("claims-database")
-
-    @server.tool(name="get_claim", description=CONTRACTS["get_claim"].render())
-    def get_claim(claim_id: str) -> dict[str, Any]:
-        return call_get_claim(svc, claim_id)
-
-    @server.tool(name="search_claims", description=CONTRACTS["search_claims"].render())
-    def search_claims(status: str | None = None, min_amount: float | None = None) -> dict[str, Any]:
-        return call_search_claims(svc, status, min_amount)
-
-    @server.resource(
-        SCHEMA_RESOURCE_URI,
-        name="claims-schema",
-        mime_type="application/json",
-    )
-    def claims_schema_resource() -> str:
-        return json.dumps(build_schema_catalog(), indent=2)
-
-    return server
-
-
-def build_policy_server(service: PolicyService | None = None) -> FastMCP:
-    """The ``policy-lookup`` server: one tool over the policy system of record."""
-    svc = service or PolicyService.from_dir()
-    server = FastMCP("policy-lookup")
-
-    @server.tool(name="lookup_policy", description=CONTRACTS["lookup_policy"].render())
-    def lookup_policy(policy_id: str) -> dict[str, Any]:
-        return call_lookup_policy(svc, policy_id)
-
-    return server
-
-
-def main(argv: list[str] | None = None) -> int:
-    """stdio entry point referenced by ``.mcp.json``."""
-    args = sys.argv[1:] if argv is None else argv
-    which = args[0] if args else "claims"
-    server = build_claims_server() if which == "claims" else build_policy_server()
-    server.run()
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
-# ============================================================================
-# FILE 4: mcp_governance/schema.py
-# ============================================================================
-"""The claims-record schema as a **single source of truth**.
-
-The ``claims://schema`` MCP resource is *derived* from ``CLAIMS_SCHEMA`` -- it is
-never hand-maintained as a second copy. A parity test asserts these field names match the
-keys actually present in ``data/claims`` so the catalog can't drift from the data.
+Crucially the bridge combines tools from *all* configured servers so they are available to
+the model **simultaneously** in one loop.
 """
 
 from __future__ import annotations
@@ -349,79 +187,296 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from mcp_governance.models import ClaimStatus, IncidentType
+from mcp_governance.scoping import Scope
+from mcp_governance.servers import (
+    build_claims_server,
+    call_get_claim,
+    call_lookup_policy,
+    call_search_claims,
+)
+from mcp_governance.services import ClaimsService, PolicyService
 
 
-class FieldSpec(BaseModel):
-    """One field in the claims schema catalog."""
+class GovernedTool(BaseModel):
+    """A tool exposed through the bridge, tagged with its origin server and scope."""
 
     name: str
-    type: str
+    server: str
+    scope: Scope
     description: str
-    example: Any
-    enum: list[str] | None = None
+    input_schema: dict[str, Any]
 
 
-CLAIMS_SCHEMA: list[FieldSpec] = [
-    FieldSpec(
-        name="claim_id",
-        type="string",
-        description="Unique claim identifier, format CLM-#####.",
-        example="CLM-10001",
-    ),
-    FieldSpec(
-        name="policy_id",
-        type="string",
-        description="Identifier of the policy this claim is filed against; "
-        "a foreign key resolvable via the policy-lookup server.",
-        example="POL-5001",
-    ),
-    FieldSpec(
-        name="claimant_name",
-        type="string",
-        description="Full legal name of the claimant (PII -- never log in cleartext).",
-        example="Margaret A. Donnelly",
-    ),
-    FieldSpec(
-        name="status",
-        type="string",
-        description="Current workflow status of the claim.",
-        example="under_review",
-        enum=[s.value for s in ClaimStatus],
-    ),
-    FieldSpec(
-        name="incident_type",
-        type="string",
-        description="Category of the insured incident.",
-        example="auto_collision",
-        enum=[t.value for t in IncidentType],
-    ),
-    FieldSpec(
-        name="amount",
-        type="number",
-        description="Claimed amount in US dollars.",
-        example=8450.0,
-    ),
-    FieldSpec(
-        name="filed_date",
-        type="string",
-        description="Date the claim was filed, ISO-8601 date (YYYY-MM-DD).",
-        example="2024-04-12",
-    ),
-    FieldSpec(
-        name="adjuster",
-        type="string",
-        description="Name of the assigned claims adjuster.",
-        example="Karen Liu",
-    ),
-]
+class Bridge:
+    """Holds the combined tool catalog and dispatches calls to the service logic."""
+
+    def __init__(
+        self,
+        tools: list[GovernedTool],
+        claims_svc: ClaimsService,
+        policy_svc: PolicyService,
+    ) -> None:
+        self._tools = {t.name: t for t in tools}
+        self._claims = claims_svc
+        self._policy = policy_svc
+
+    # --- introspection ------------------------------------------------------------
+
+    def tool_names(self) -> set[str]:
+        return set(self._tools)
+
+    def anthropic_tools(self) -> list[dict[str, Any]]:
+        """All governed tools, from every server, as Anthropic tool definitions."""
+        return [
+            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+            for t in self._tools.values()
+        ]
+
+    def server_for(self, name: str) -> str:
+        return self._tools[name].server
+
+    def scope_for(self, name: str) -> Scope:
+        return self._tools[name].scope
+
+    # --- dispatch -----------------------------------------------------------------
+
+    def dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "get_claim":
+            return call_get_claim(self._claims, str(args["claim_id"]))
+        if name == "search_claims":
+            return call_search_claims(
+                self._claims, args.get("status"), args.get("min_amount")
+            )
+        if name == "lookup_policy":
+            return call_lookup_policy(self._policy, str(args["policy_id"]))
+        raise KeyError(f"unknown tool {name!r}")
 
 
-def build_schema_catalog() -> dict[str, Any]:
-    """Render the schema source into the content-catalog payload exposed at
-    ``claims://schema``. Derived from :data:`CLAIMS_SCHEMA`, never duplicated."""
-    return {
-        "resource": "claims://schema",
-        "description": "Discover claim record fields and allowed enums without exploratory calls.",
-        "fields": [spec.model_dump(exclude_none=True) for spec in CLAIMS_SCHEMA],
-    }
+_SCOPE_BY_SERVER = {"claims-database": Scope.PROJECT, "policy-lookup": Scope.PROJECT}
+
+
+async def build_bridge(
+    claims_svc: ClaimsService | None = None,
+    policy_svc: PolicyService | None = None,
+) -> Bridge:
+    """Construct the bridge by reading both servers' registered tools.
+
+    The claims server is the source of both the claims tools and the schema resource; the
+    policy server supplies ``lookup_policy``. Building the policy server inline keeps the
+    bridge self-contained while still reading real FastMCP tool schemas."""
+    from mcp_governance.servers import build_policy_server
+
+    claims = claims_svc or ClaimsService.from_dir()
+    policy = policy_svc or PolicyService.from_dir()
+
+    tools: list[GovernedTool] = []
+    # TODO (LO-6): read the registered tools from BOTH servers and expose them
+    #   SIMULTANEOUSLY. The common under-build is to wire one server; the model must see
+    #   every configured server's tools at once. For each (server, server_name) in
+    #   build_claims_server(claims)/"claims-database" and build_policy_server(policy)/
+    #   "policy-lookup": `for tool in await server.list_tools():` (list_tools is async)
+    #   append a GovernedTool(name, server=server_name, scope=_SCOPE_BY_SERVER[server_name],
+    #   description=tool.description or "", input_schema=tool.inputSchema).
+    for server, server_name in (
+        (build_claims_server(claims), "claims-database"),
+        (build_policy_server(policy), "policy-lookup"),
+    ):
+        for tool in await server.list_tools():
+            tools.append(
+                GovernedTool(
+                    name=tool.name,
+                    server=server_name,
+                    scope=_SCOPE_BY_SERVER[server_name],
+                    description=tool.description or "",
+                    input_schema=tool.inputSchema,
+                )
+            )
+
+    return Bridge(tools, claims, policy)
+
+
+# ============================================================================
+# FILE 3: mcp_governance/loop.py
+# ============================================================================
+"""The guarded agent loop.
+
+The model runs through a :class:`ModelRunner` Protocol so the real Anthropic client and a
+scripted test double are interchangeable (no mocks at the API boundary -- the real path
+makes real calls; the fake is a double for the *loop*, not a fake HTTP response). Every
+tool call is dispatched through the :class:`~mcp_governance.audit.AuditedToolRunner` gateway,
+so it lands in the audit trail. Termination is driven by ``stop_reason``.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from pydantic import BaseModel
+
+from mcp_governance.audit import AuditedToolRunner, AuditTrail, Clock, SystemClock
+from mcp_governance.bridge import Bridge
+from mcp_governance.config import DEFAULT_MODEL
+
+SYSTEM_PROMPT = (
+    "You are a claims operations assistant for Northwind Mutual, a property and casualty "
+    "insurer. Answer questions about claims and policies accurately. Choose the most "
+    "appropriate available tool for each request based on the tool descriptions, and never "
+    "guess values you can look up. If a lookup fails, explain why and the recommended next "
+    "step. Do not fabricate claim or policy data."
+)
+
+MAX_ITERATIONS = 8  # runaway backstop only; real termination is stop_reason == "end_turn"
+
+
+class ModelRunner(Protocol):
+    def create(
+        self, *, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> Any: ...
+
+
+class AnthropicRunner:
+    """Real Anthropic client. Temperature 0 for reproducibility."""
+
+    def __init__(self, client: Any = None, model: str = DEFAULT_MODEL) -> None:
+        if client is None:
+            import anthropic
+
+            client = anthropic.Anthropic()
+        self._client = client
+        self._model = model
+
+    def create(
+        self, *, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> Any:
+        return self._client.messages.create(
+            model=self._model,
+            max_tokens=1024,
+            temperature=0,
+            system=system,
+            tools=tools,
+            messages=messages,
+        )
+
+
+@dataclass
+class TextBlock:
+    text: str
+    type: str = "text"
+
+
+@dataclass
+class ToolUseBlock:
+    name: str
+    input: dict[str, Any]
+    id: str
+    type: str = "tool_use"
+
+
+@dataclass
+class ScriptedResponse:
+    stop_reason: str
+    content: list[Any] = field(default_factory=list)
+
+
+class ScriptedRunner:
+    """Returns pre-scripted responses in order -- a double for the loop, used to prove the
+    enforcement is deterministic regardless of what the model attempts."""
+
+    def __init__(self, responses: list[ScriptedResponse]) -> None:
+        self._responses = list(responses)
+        self.calls = 0
+
+    def create(
+        self, *, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> ScriptedResponse:
+        response = self._responses[self.calls]
+        self.calls += 1
+        return response
+
+
+class Outcome(BaseModel):
+    stop_reason: str
+    final_text: str
+    tool_calls: list[str]
+    audit_entries: int
+
+
+def _content_to_wire(content: list[Any]) -> list[dict[str, Any]]:
+    wire: list[dict[str, Any]] = []
+    for block in content:
+        if getattr(block, "type", None) == "text":
+            wire.append({"type": "text", "text": block.text})
+        elif getattr(block, "type", None) == "tool_use":
+            wire.append(
+                {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
+            )
+    return wire
+
+
+def run_agent(
+    *,
+    request: str,
+    runner: ModelRunner,
+    bridge: Bridge,
+    trail: AuditTrail,
+    clock: Clock | None = None,
+    caller_identity: str = "unknown",
+    system_prompt: str = SYSTEM_PROMPT,
+    max_iterations: int = MAX_ITERATIONS,
+) -> Outcome:
+    """Drive the model until it stops requesting tools. Returns a typed outcome."""
+    # TODO (LO-6 loop): drive the model with a stop_reason loop, routing every tool call
+    #   through the AuditedToolRunner gateway so it lands in the audit trail.
+    #   1. gateway = AuditedToolRunner(bridge, trail, clock or SystemClock(), caller_identity)
+    #   2. tools = bridge.anthropic_tools(); seed messages = [{"role":"user","content":request}]
+    #   3. loop up to max_iterations (a backstop only):
+    #        response = runner.create(system=system_prompt, messages=messages, tools=tools)
+    #        - if response.stop_reason != "tool_use": return Outcome(stop_reason, final text
+    #          joined from the text blocks, tool_calls, audit_entries=len(trail))  <- the
+    #          real termination is stop_reason == "end_turn", NOT the iteration cap.
+    #        - else: append the assistant turn (_content_to_wire), run each tool_use block
+    #          through gateway.run(name, input), append the tool_result blocks as the next
+    #          user message, and continue.
+    #   4. if the loop falls through, return an Outcome with stop_reason="max_iterations".
+    gateway = AuditedToolRunner(bridge, trail, clock or SystemClock(), caller_identity)
+    tools = bridge.anthropic_tools()
+    messages: list[dict[str, Any]] = [{"role": "user", "content": request}]
+    tool_calls: list[str] = []
+
+    for _ in range(max_iterations):
+        response = runner.create(system=system_prompt, messages=messages, tools=tools)
+        if response.stop_reason != "tool_use":
+            final_text = "".join(
+                block.text for block in response.content if getattr(block, "type", None) == "text"
+            )
+            return Outcome(
+                stop_reason=response.stop_reason,
+                final_text=final_text,
+                tool_calls=tool_calls,
+                audit_entries=len(trail),
+            )
+
+        messages.append({"role": "assistant", "content": _content_to_wire(response.content)})
+        tool_results: list[dict[str, Any]] = []
+        for block in response.content:
+            if getattr(block, "type", None) == "tool_use":
+                tool_calls.append(block.name)
+                result = gateway.run(block.name, dict(block.input))
+                tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": json.dumps(result),
+                        "is_error": bool(result.get("is_error")),
+                    }
+                )
+        messages.append({"role": "user", "content": tool_results})
+
+    return Outcome(
+        stop_reason="max_iterations",
+        final_text="",
+        tool_calls=tool_calls,
+        audit_entries=len(trail),
+    )
