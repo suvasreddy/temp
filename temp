@@ -1,143 +1,123 @@
-"""Bridge between the MCP tool layer and the Anthropic Messages API.
+"""Built-in vs custom tool-selection framework.
 
-Two conversions live here:
-
-- :func:`anthropic_tool_schemas` turns the MCP server's registered tools into the
-  ``{name, description, input_schema}`` shape the Messages API expects — so the tool
-  descriptions and schemas have a single source of truth (the MCP server).
-- :func:`to_tool_result_block` maps a :class:`ToolResult` (MCP camelCase ``isError``) into a
-  Messages API ``tool_result`` content block (snake_case ``is_error``).
+Maps a task description to the correct tool. Built-in tools (Grep, Glob, Read, Write, Edit,
+Bash) handle codebase/file work; the custom inventory MCP tools handle domain operations. The
+framework also encodes the Edit-fails fallback: when Edit cannot find a unique anchor, the
+reliable choice is Read + Write.
 """
 
 from __future__ import annotations
 
-import asyncio
-import json
-from typing import Any
+CUSTOM_INVENTORY = "<custom inventory tool>"
 
-from mcp.server.fastmcp import FastMCP
+# TODO: Build the priority-ordered rule table that maps a task to the narrowest correct tool.
+# Each rule is (tool, keywords); the first matching rule wins, so order from most specific to
+# most general. Cover: domain operations -> CUSTOM_INVENTORY; an Edit with no unique anchor ->
+# "Read+Write"; plus Glob, Grep, Bash, Write, Edit, Read for file/codebase work.
+_RULES: list[tuple[str, tuple[str, ...]]] = [
+    (
+        CUSTOM_INVENTORY,
+        (
+            "stock",
+            "inventory",
+            "warehouse",
+            "sku",
+            "return",
+            "rma",
+            "price",
+            "shrinkage",
+            "refund",
+        ),
+    ),
+    (
+        "Read+Write",
+        (
+            "no unique",
+            "not unique",
+            "ambiguous anchor",
+            "unique anchor",
+            "edit fails",
+        ),
+    ),
+    (
+        "Glob",
+        (
+            "glob",
+            "matching",
+            "by name pattern",
+            "file pattern",
+            "extension",
+            "*.",
+        ),
+    ),
+    (
+        "Grep",
+        (
+            "grep",
+            "search",
+            "callers",
+            "find all",
+            "occurrences",
+            "where is",
+            "regex",
+        ),
+    ),
+    (
+        "Bash",
+        (
+            "bash",
+            "run ",
+            "execute",
+            "shell",
+            "command",
+            "pytest",
+            "invoke the cli",
+        ),
+    ),
+    (
+        "Write",
+        (
+            "write",
+            "create",
+            "overwrite",
+            "new file",
+            "from scratch",
+        ),
+    ),
+    (
+        "Edit",
+        (
+            "edit",
+            "targeted",
+            "in-place",
+            "patch",
+            "modify a line",
+            "replace the line",
+        ),
+    ),
+    (
+        "Read",
+        (
+            "read",
+            "open",
+            "view",
+            "contents of",
+            "inspect the file",
+        ),
+    ),
+]
 
-from inventory_agent.errors import ToolResult
 
+def select_tool(task: str) -> str:
+    """Return the tool best suited to ``task``.
 
-def anthropic_tool_schemas(server: FastMCP) -> list[dict[str, Any]]:
-    """Convert the MCP server's tools into Anthropic Messages API tool schemas."""
-    # TODO: Ask the server for its registered tools and return one {name, description,
-    # input_schema} dict per tool — exactly the scoped tool set the model is allowed to see,
-    # nothing else. Note list_tools() is async; call it from this sync function with asyncio.run.
-    registered_tools = asyncio.run(server.list_tools())
-    return [
-        {
-            "name": tool.name,
-            "description": tool.description,
-            "input_schema": tool.inputSchema,
-        }
-        for tool in registered_tools
-    ]
-
-
-def to_tool_result_block(tool_use_id: str, result: ToolResult) -> dict[str, Any]:
-    """Build a Messages API ``tool_result`` content block from a :class:`ToolResult`.
-
-    The MCP layer uses camelCase ``isError``; the Messages API block uses snake_case
-    ``is_error``. The full structured envelope is serialized as the block's text content so the
-    agent sees the category and retryability.
+    Returns a built-in tool name (``Grep``/``Glob``/``Read``/``Write``/``Edit``/``Bash``),
+    the ``Read+Write`` fallback, or :data:`CUSTOM_INVENTORY` for domain operations.
     """
-    return {
-        "type": "tool_result",
-        "tool_use_id": tool_use_id,
-        "is_error": result.is_error,
-        "content": json.dumps(result.to_wire()),
-    }
-
-
-=======
-
-
-"""Tool-distribution and tool_choice policy.
-
-Encodes two architectural decisions for the inventory agent:
-
-- **Distribution** — the agent is scoped to four tools, within the 4-5-per-agent guideline
-  (too many tools, e.g. 18 vs 4-5, degrades selection reliability).
-- **tool_choice** — each workflow maps to one of the three Messages API modes: forced single
-  tool, ``any`` (must call a tool), or ``auto`` (model decides).
-"""
-
-from __future__ import annotations
-
-from enum import StrEnum
-from typing import Any
-
-from mcp.server.fastmcp import FastMCP
-
-from inventory_agent.bridge import anthropic_tool_schemas
-
-MAX_TOOLS_PER_AGENT = 5
-DEFAULT_MAX_TOKENS = 1024
-
-
-class Workflow(StrEnum):
-    """Retail workflows, each with a distinct tool_choice requirement."""
-
-    VERIFY_BEFORE_RETURN = "verify_before_return"  # force check_stock first
-    GUARANTEED_TOOL = "guaranteed_tool"  # any: must produce a structured tool call
-    OPEN_ENDED = "open_ended"  # auto: model decides
-
-
-def tool_choice_for(workflow: Workflow) -> dict[str, str]:
-    """Return the Messages API ``tool_choice`` payload for a workflow."""
-    # TODO: Map each workflow to its tool_choice payload. VERIFY_BEFORE_RETURN forces a single
-    # named tool ({"type": "tool", "name": ...}) so sequencing is guaranteed; GUARANTEED_TOOL
-    # uses {"type": "any"}; OPEN_ENDED uses {"type": "auto"}.
-    match workflow:
-        case Workflow.VERIFY_BEFORE_RETURN:
-            return {"type": "tool", "name": "check_stock"}
-        case Workflow.GUARANTEED_TOOL:
-            return {"type": "any"}
-        case Workflow.OPEN_ENDED:
-            return {"type": "auto"}
-
-
-def build_messages_request(
-    model: str,
-    messages: list[dict[str, Any]],
-    server: FastMCP,
-    workflow: Workflow,
-    max_tokens: int = DEFAULT_MAX_TOKENS,
-) -> dict[str, Any]:
-    """Assemble a well-formed Anthropic Messages API request for a workflow."""
-    # TODO: Assemble the request dict: model, max_tokens, messages, the scoped tool schemas
-    # (from anthropic_tool_schemas), and the tool_choice for this workflow.
-    return {
-        "model": model,
-        "max_tokens": max_tokens,
-        "messages": messages,
-        "tools": anthropic_tool_schemas(server),
-        "tool_choice": tool_choice_for(workflow),
-    }
-
-
-class ReturnWorkflowGuard:
-    """Enforces that ``check_stock`` is invoked before ``process_return``.
-
-    Demonstrates forced-selection ordering at the application layer: the first turn forces
-    ``check_stock`` (see ``Workflow.VERIFY_BEFORE_RETURN``), and this guard refuses a
-    ``process_return`` until a stock check has been recorded.
-    """
-
-    def __init__(self) -> None:
-        self._stock_checked = False
-
-    def record(self, tool_name: str) -> None:
-        # TODO: Remember when check_stock has run so the guard can release process_return.
-        if tool_name == "check_stock":
-            self._stock_checked = True
-
-    def can_run(self, tool_name: str) -> bool:
-        # TODO: Allow any tool except process_return, which is allowed only after check_stock
-        # has been recorded.
-        if tool_name == "process_return":
-            return self._stock_checked
-        return True
-
+    text = task.lower()
+    for tool, keywords in _RULES:
+        if any(keyword in text for keyword in keywords):
+            return tool
+    # TODO: Choose a safe default tool when no rule matches (the most read-only, least
+    # destructive option).
+    return "Read"
