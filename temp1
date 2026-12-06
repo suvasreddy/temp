@@ -234,8 +234,10 @@ def process_with_resubmission(
             elif error.category == "missing_source":
                 final[pid] = RetryFutileEscalation(
                     policy_id=pid,
-                    reason=error.message,
+                    field=error.field,
+                    category="missing_source",
                     detected_pattern=error.detected_pattern,
+                    reason=error.message,
                 )
             else:
                 history_by_pid.setdefault(pid, []).append(error)
@@ -287,20 +289,26 @@ def process_with_resubmission(
             elif error.category == "missing_source":
                 final[pid] = RetryFutileEscalation(
                     policy_id=pid,
-                    reason=error.message,
+                    field=error.field,
+                    category="missing_source",
                     detected_pattern=error.detected_pattern,
+                    reason=error.message,
                 )
             else:
                 final[pid] = RetryFutileEscalation(
                     policy_id=pid,
-                    reason=error.message,
+                    field=error.field,
+                    category=error.category,
                     detected_pattern=f"retries_exhausted__{error.detected_pattern}",
+                    reason=error.message,
                 )
         else:
             final[pid] = RetryFutileEscalation(
                 policy_id=pid,
-                reason=f"Batch item finished with status '{item.status}': {item.error}",
+                field="<batch_item>",
+                category="batch_error",
                 detected_pattern=f"batch_item_{item.status}",
+                reason=f"Batch item finished with status '{item.status}': {item.error}",
             )
 
     return final
