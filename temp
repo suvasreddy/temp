@@ -1,482 +1,337 @@
 # ============================================================================
-# FILE 1: mcp_governance/audit.py
+# FILE 1: mortgage_extractor/schema.py
 # ============================================================================
-"""The **audit trail** (enterprise decision #4) and the **gateway** every governed tool
-call passes through (decision #3).
+"""JSON Schema for mortgage document extraction.
 
-Every MCP tool call routed through :class:`AuditedToolRunner` produces exactly one
-append-only :class:`AuditEntry` carrying the *scope* (the identity boundary), the server,
-the tool, the caller, an argument **digest** (never raw PII/credentials), and the outcome.
+The schema is a single canonical structure spanning all three document types
+(loan application, appraisal, income verification). Per-document-type extractor
+tools share these properties but differ in their ``required`` lists.
+
+Nullable fields use the union-type idiom (``type: ["<base>", "null"]``) so the
+model can return ``null`` for absent fields rather than fabricating values.
+Categorical fields that may grow over time use the ``enum + "other" + *_detail``
+pattern: when none of the enum members fit, the model emits ``"other"`` and
+writes a free-text reason into the sibling ``_detail`` field.
 """
-
-from __future__ import annotations
-
-import hashlib
-import json
-from datetime import UTC, datetime
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
-
-from pydantic import BaseModel, ConfigDict
-
-from mcp_governance.scoping import Scope
-
-if TYPE_CHECKING:
-    from mcp_governance.bridge import Bridge
-
-
-class Clock(Protocol):
-    """Injected so audit timestamps are deterministic in tests."""
-
-    def now(self) -> str: ...
-
-
-class SystemClock:
-    def now(self) -> str:
-        return datetime.now(UTC).isoformat()
-
-
-class FixedClock:
-    """Monotonic, deterministic clock for tests."""
-
-    def __init__(self, start: int = 0) -> None:
-        self._t = start
-
-    def now(self) -> str:
-        value = f"1970-01-01T00:00:{self._t:02d}+00:00"
-        self._t += 1
-        return value
-
-
-def arg_digest(args: dict[str, Any]) -> str:
-    """A stable SHA-256 digest of tool arguments. Identical args -> identical digest;
-    raw values (e.g. a claim_id) never appear in cleartext in the audit entry."""
-    # TODO (LO-6 audit trail): return a stable SHA-256 hex digest of `args` so identical
-    #   args produce an identical digest and a raw claim_id/policy_id NEVER lands in the
-    #   trail in cleartext. Hash a canonical JSON encoding (sort_keys=True, compact
-    #   separators, default=str) so dict ordering doesn't change the digest.
-    canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-class AuditEntry(BaseModel):
-    """One immutable audit record."""
-
-    model_config = ConfigDict(frozen=True)
-
-    timestamp: str
-    server: str
-    scope: Scope
-    tool: str
-    caller_identity: str
-    arg_digest: str
-    outcome: str  # "ok" | "error"
-
-
-class AuditTrail:
-    """Append-only, inspectable log. There is no public mutate or delete API."""
-
-    def __init__(self) -> None:
-        self._entries: list[AuditEntry] = []
-
-    def record(self, entry: AuditEntry) -> None:
-        # TODO (LO-6 audit trail): append `entry`. The trail is APPEND-ONLY -- this is the
-        #   only way entries enter it, and there is deliberately no mutate/delete API, so a
-        #   compliance log can never be quietly edited after the fact.
-        self._entries.append(entry)
-
-    @property
-    def entries(self) -> tuple[AuditEntry, ...]:
-        return tuple(self._entries)
-
-    def __len__(self) -> int:
-        return len(self._entries)
-
-    def to_json(self) -> str:
-        return json.dumps([e.model_dump() for e in self._entries], indent=2)
-
-    def append_to_file(self, path: Path) -> None:
-        """Persist the trail for later compliance review (JSON array on disk)."""
-        existing: list[dict[str, Any]] = []
-        if path.exists():
-            existing = json.loads(path.read_text())
-        existing.extend(e.model_dump() for e in self._entries)
-        path.write_text(json.dumps(existing, indent=2))
-
-    @staticmethod
-    def load_file(path: Path) -> list[AuditEntry]:
-        if not path.exists():
-            return []
-        return [AuditEntry.model_validate(r) for r in json.loads(path.read_text())]
-
-
-class AuditedToolRunner:
-    """The gateway: dispatch a tool call and record exactly one audit entry for it."""
-
-    def __init__(
-        self,
-        bridge: Bridge,
-        trail: AuditTrail,
-        clock: Clock | None = None,
-        caller_identity: str = "unknown",
-    ) -> None:
-        self._bridge = bridge
-        self._trail = trail
-        self._clock = clock or SystemClock()
-        self._caller = caller_identity
-
-    def run(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        # TODO (LO-6 gateway): EVERY governed tool call passes through here. Steps:
-        #   1. digest = arg_digest(args)  (never store raw args)
-        #   2. resolve server + scope from the bridge (server_for / scope_for)
-        #   3. dispatch the call via self._bridge.dispatch(name, args); outcome is "error"
-        #      if result.get("is_error") else "ok"
-        #   4. CATCH any exception into a structured error result (never let a tool crash
-        #      the loop -- Graceful Tool Failure), outcome "error"
-        #   5. record EXACTLY ONE AuditEntry (timestamp from self._clock.now(), the scope as
-        #      the identity boundary, the digest, the caller, the outcome)
-        #   6. return the result dict
-        digest = arg_digest(args)
-        server = self._bridge.server_for(name)
-        scope = self._bridge.scope_for(name)
-        try:
-            result = self._bridge.dispatch(name, args)
-            outcome = "error" if result.get("is_error") else "ok"
-        except Exception as exc:
-            result = {
-                "found": False,
-                "is_error": True,
-                "error_category": "exception",
-                "reason": str(exc),
-            }
-            outcome = "error"
-
-        self._trail.record(
-            AuditEntry(
-                timestamp=self._clock.now(),
-                server=server,
-                scope=scope,
-                tool=name,
-                caller_identity=self._caller,
-                arg_digest=digest,
-                outcome=outcome,
-            )
-        )
-        return result
-
-
-# ============================================================================
-# FILE 2: mcp_governance/bridge.py
-# ============================================================================
-"""The bridge between the governed FastMCP servers and the Anthropic tool-use loop.
-
-In a live Claude Code session the MCP client connects to each server over stdio, discovers
-their tools, and presents them to the model. Here we do the same thing **in-process**: we
-read each server's registered tools (descriptions + JSON schemas come straight from the
-FastMCP registration, so they stay the single source of truth) and expose them as Anthropic
-``tools`` definitions, dispatching calls back to the shared service logic. The bridge is the
-in-process equivalent of what Claude Code's MCP client does over stdio.
-
-Crucially the bridge combines tools from *all* configured servers so they are available to
-the model **simultaneously** in one loop.
-"""
-
 from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
-
-from mcp_governance.scoping import Scope
-from mcp_governance.servers import (
-    build_claims_server,
-    call_get_claim,
-    call_lookup_policy,
-    call_search_claims,
-)
-from mcp_governance.services import ClaimsService, PolicyService
+JsonSchema = dict[str, Any]
 
 
-class GovernedTool(BaseModel):
-    """A tool exposed through the bridge, tagged with its origin server and scope."""
-
-    name: str
-    server: str
-    scope: Scope
-    description: str
-    input_schema: dict[str, Any]
-
-
-class Bridge:
-    """Holds the combined tool catalog and dispatches calls to the service logic."""
-
-    def __init__(
-        self,
-        tools: list[GovernedTool],
-        claims_svc: ClaimsService,
-        policy_svc: PolicyService,
-    ) -> None:
-        self._tools = {t.name: t for t in tools}
-        self._claims = claims_svc
-        self._policy = policy_svc
-
-    # --- introspection ------------------------------------------------------------
-
-    def tool_names(self) -> set[str]:
-        return set(self._tools)
-
-    def anthropic_tools(self) -> list[dict[str, Any]]:
-        """All governed tools, from every server, as Anthropic tool definitions."""
-        return [
-            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
-            for t in self._tools.values()
-        ]
-
-    def server_for(self, name: str) -> str:
-        return self._tools[name].server
-
-    def scope_for(self, name: str) -> Scope:
-        return self._tools[name].scope
-
-    # --- dispatch -----------------------------------------------------------------
-
-    def dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        if name == "get_claim":
-            return call_get_claim(self._claims, str(args["claim_id"]))
-        if name == "search_claims":
-            return call_search_claims(
-                self._claims, args.get("status"), args.get("min_amount")
-            )
-        if name == "lookup_policy":
-            return call_lookup_policy(self._policy, str(args["policy_id"]))
-        raise KeyError(f"unknown tool {name!r}")
+# TODO: Define the closed-but-extendable categorical value lists. Each list is
+# an enum that the model will pick from. The final entry of every list must be
+# "other" so the model has a legal escape hatch when the document names a
+# category the schema does not yet cover.
+PROPERTY_TYPES: list[str] = [
+    "single_family",
+    "condo",
+    "townhouse",
+    "multi_family",
+    "manufactured",
+    "other",
+]
+OCCUPANCY_TYPES: list[str] = [
+    "primary_residence",
+    "second_home",
+    "investment_property",
+    "other",
+]
+LOAN_PURPOSES: list[str] = [
+    "purchase",
+    "refinance_rate_term",
+    "refinance_cash_out",
+    "other",
+]
 
 
-_SCOPE_BY_SERVER = {"claims-database": Scope.PROJECT, "policy-lookup": Scope.PROJECT}
+def mortgage_data_schema() -> JsonSchema:
+    """Return the canonical JSON Schema for mortgage data extraction.
+
+    The schema is an object with four top-level sub-objects: borrower,
+    property, loan, and income. Each sub-object has its own ``properties`` map
+    and ``required`` list. The top-level ``required`` list names the
+    sub-objects that must always be present.
+
+    Design rules for this schema (these are the LO):
+
+1. A field that is reliably present in the document goes in the relevant
+       sub-object's ``required`` list and has a plain ``type: "<base>"``.
+2. A field that is often absent uses the nullable union idiom:
+       ``type: ["<base>", "null"]`` and stays out of ``required``.
+3. A categorical field whose value space will grow over time uses an
+       ``enum`` ending in ``"other"`` and is paired with a sibling
+       ``*_detail`` string field that captures the free-text spillover when
+       the model emits ``"other"``.
+4. Per-document-type ``required`` lists (set by ``tools.doc_type_extractor``
+       at extraction time) override the schema's top-level required list. Mark
+       only what every document type carries here at the schema level.
+    """
+    return {
+        "type": "object",
+        "properties": {
+            "borrower": {
+                "type": "object",
+                "properties": {
+                    "full_name": {"type": "string"},
+                    "coborrower_name": {"type": ["string", "null"]},
+                    "email": {"type": ["string", "null"]},
+                    "phone": {"type": ["string", "null"]},
+                },
+                "required": ["full_name"],
+            },
+            "property": {
+                "type": "object",
+                "properties": {
+                    "address": {"type": "string"},
+                    "property_type": {
+                        "type": "string",
+                        "enum": PROPERTY_TYPES,
+                    },
+                    "property_type_detail": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Free-text detail when property_type is 'other'; "
+                            "null when a standard enum value applies."
+                        ),
+                    },
+                    "occupancy_type": {
+                        "type": "string",
+                        "enum": OCCUPANCY_TYPES,
+                    },
+                    "occupancy_type_detail": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Free-text detail when occupancy_type is 'other'; "
+                            "null when a standard enum value applies."
+                        ),
+                    },
+                    "year_built": {"type": ["integer", "null"]},
+                    "hoa_dues_monthly": {"type": ["number", "null"]},
+                    "appraised_value": {"type": ["number", "null"]},
+                },
+                "required": ["address", "property_type", "occupancy_type"],
+            },
+            "loan": {
+                "type": "object",
+                "properties": {
+                    "amount": {"type": "number"},
+                    "loan_purpose": {
+                        "type": "string",
+                        "enum": LOAN_PURPOSES,
+                    },
+                    "loan_purpose_detail": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Free-text detail when loan_purpose is 'other'; "
+                            "null when a standard enum value applies."
+                        ),
+                    },
+                    "term_months": {"type": ["integer", "null"]},
+                    "interest_rate": {"type": ["number", "null"]},
+                },
+                "required": ["amount", "loan_purpose"],
+            },
+            "income": {
+                "type": "object",
+                "properties": {
+                    "monthly_gross": {"type": ["number", "null"]},
+                    "bonus_ytd": {"type": ["number", "null"]},
+                    "overtime_ytd": {"type": ["number", "null"]},
+                    "employer_name": {"type": ["string", "null"]},
+                },
+                "required": [],
+            },
+        },
+        "required": ["borrower", "property", "loan", "income"],
+    }
 
 
-async def build_bridge(
-    claims_svc: ClaimsService | None = None,
-    policy_svc: PolicyService | None = None,
-) -> Bridge:
-    """Construct the bridge by reading both servers' registered tools.
+def list_nullable_fields(schema: JsonSchema) -> list[str]:
+    """Return dotted paths of every nullable leaf field in the schema.
 
-    The claims server is the source of both the claims tools and the schema resource; the
-    policy server supplies ``lookup_policy``. Building the policy server inline keeps the
-    bridge self-contained while still reading real FastMCP tool schemas."""
-    from mcp_governance.servers import build_policy_server
+    A leaf is "nullable" when its declared ``type`` is a list containing
+    ``"null"`` (the JSON Schema idiom for union with null). Object-typed
+    properties are traversed recursively.
+    """
+    nullable_paths: list[str] = []
 
-    claims = claims_svc or ClaimsService.from_dir()
-    policy = policy_svc or PolicyService.from_dir()
+    def _collect(node: dict[str, Any], prefix: str) -> None:
+        props = node.get("properties")
+        if not isinstance(props, dict):
+            return
+        for field_name, field_schema in props.items():
+            if not isinstance(field_schema, dict):
+                continue
+            path = f"{prefix}.{field_name}" if prefix else field_name
+            field_type = field_schema.get("type")
+            if isinstance(field_type, list) and "null" in field_type:
+                nullable_paths.append(path)
+            elif field_type == "object":
+                _collect(field_schema, path)
 
-    tools: list[GovernedTool] = []
-    # TODO (LO-6): read the registered tools from BOTH servers and expose them
-    #   SIMULTANEOUSLY. The common under-build is to wire one server; the model must see
-    #   every configured server's tools at once. For each (server, server_name) in
-    #   build_claims_server(claims)/"claims-database" and build_policy_server(policy)/
-    #   "policy-lookup": `for tool in await server.list_tools():` (list_tools is async)
-    #   append a GovernedTool(name, server=server_name, scope=_SCOPE_BY_SERVER[server_name],
-    #   description=tool.description or "", input_schema=tool.inputSchema).
-    for server, server_name in (
-        (build_claims_server(claims), "claims-database"),
-        (build_policy_server(policy), "policy-lookup"),
-    ):
-        for tool in await server.list_tools():
-            tools.append(
-                GovernedTool(
-                    name=tool.name,
-                    server=server_name,
-                    scope=_SCOPE_BY_SERVER[server_name],
-                    description=tool.description or "",
-                    input_schema=tool.inputSchema,
-                )
-            )
-
-    return Bridge(tools, claims, policy)
+    _collect(schema, "")
+    return nullable_paths
 
 
 # ============================================================================
-# FILE 3: mcp_governance/loop.py
+# FILE 2: mortgage_extractor/tools.py
 # ============================================================================
-"""The guarded agent loop.
+"""Anthropic tool definitions for the mortgage extraction pipeline.
 
-The model runs through a :class:`ModelRunner` Protocol so the real Anthropic client and a
-scripted test double are interchangeable (no mocks at the API boundary -- the real path
-makes real calls; the fake is a double for the *loop*, not a fake HTTP response). Every
-tool call is dispatched through the :class:`~mcp_governance.audit.AuditedToolRunner` gateway,
-so it lands in the audit trail. Termination is driven by ``stop_reason``.
+A "tool" in the Anthropic Messages API is a JSON object with a ``name``,
+``description``, and ``input_schema`` (JSON Schema). When the API returns a
+``tool_use`` content block, its ``input`` is guaranteed to validate against
+this schema, which is how this project enforces structured output.
+
+The canonical extractor tool, :func:`extract_mortgage_data`, will be registered
+for the second pass of the pipeline in Exercise 2. The classifier tool,
+:func:`classify_document`, will be registered for the forced first pass. Both
+share the schema you build in :mod:`mortgage_extractor.schema`.
 """
-
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TypedDict
 
-from pydantic import BaseModel
-
-from mcp_governance.audit import AuditedToolRunner, AuditTrail, Clock, SystemClock
-from mcp_governance.bridge import Bridge
-from mcp_governance.config import DEFAULT_MODEL
-
-SYSTEM_PROMPT = (
-    "You are a claims operations assistant for Northwind Mutual, a property and casualty "
-    "insurer. Answer questions about claims and policies accurately. Choose the most "
-    "appropriate available tool for each request based on the tool descriptions, and never "
-    "guess values you can look up. If a lookup fails, explain why and the recommended next "
-    "step. Do not fabricate claim or policy data."
-)
-
-MAX_ITERATIONS = 8  # runaway backstop only; real termination is stop_reason == "end_turn"
+from mortgage_extractor.models import DocumentType
+from mortgage_extractor.schema import JsonSchema, mortgage_data_schema
 
 
-class ModelRunner(Protocol):
-    def create(
-        self, *, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
-    ) -> Any: ...
-
-
-class AnthropicRunner:
-    """Real Anthropic client. Temperature 0 for reproducibility."""
-
-    def __init__(self, client: Any = None, model: str = DEFAULT_MODEL) -> None:
-        if client is None:
-            import anthropic
-
-            client = anthropic.Anthropic()
-        self._client = client
-        self._model = model
-
-    def create(
-        self, *, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
-    ) -> Any:
-        return self._client.messages.create(
-            model=self._model,
-            max_tokens=1024,
-            temperature=0,
-            system=system,
-            tools=tools,
-            messages=messages,
-        )
-
-
-@dataclass
-class TextBlock:
-    text: str
-    type: str = "text"
-
-
-@dataclass
-class ToolUseBlock:
+class ToolDefinition(TypedDict):
     name: str
-    input: dict[str, Any]
-    id: str
-    type: str = "tool_use"
+    description: str
+    input_schema: JsonSchema
 
 
-@dataclass
-class ScriptedResponse:
-    stop_reason: str
-    content: list[Any] = field(default_factory=list)
+def extract_mortgage_data() -> ToolDefinition:
+    """Return the canonical mortgage-data extractor tool definition.
+
+    The tool's input_schema is the full mortgage_data_schema. The description
+    is the model's read-once instruction sheet for what the tool extracts.
+    """
+    return {
+        "name": "extract_mortgage_data",
+        "description": (
+            "Extract structured mortgage fields from borrower, property, loan, and "
+            "income sections based strictly on the document text. Return null for "
+            "any optional or unstated field rather than guessing or fabricating "
+            "values. Whenever a categorical field does not match a listed option, "
+            "set that field to 'other' and record the exact details in the "
+            "corresponding *_detail field."
+        ),
+        "input_schema": mortgage_data_schema(),
+    }
 
 
-class ScriptedRunner:
-    """Returns pre-scripted responses in order -- a double for the loop, used to prove the
-    enforcement is deterministic regardless of what the model attempts."""
+def classify_document() -> ToolDefinition:
+    """Return the document-classifier tool definition.
 
-    def __init__(self, responses: list[ScriptedResponse]) -> None:
-        self._responses = list(responses)
-        self.calls = 0
+    The classifier returns one of the four supported document types plus a
+    one-sentence reason. The reason is what surfaces in
+    ``UnsupportedDocumentTypeError`` when the type is ``"other"``.
+    """
+    return {
+        "name": "classify_document",
+        "description": (
+            "Classify the mortgage document into loan_application, appraisal, "
+            "income_verification, or other, along with a concise reason."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "document_type": {
+                    "type": "string",
+                    "enum": [
+                        "loan_application",
+                        "appraisal",
+                        "income_verification",
+                        "other",
+                    ],
+                },
+                "reason": {
+                    "type": "string",
+                },
+            },
+            "required": ["document_type", "reason"],
+        },
+    }
 
-    def create(
-        self, *, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
-    ) -> ScriptedResponse:
-        response = self._responses[self.calls]
-        self.calls += 1
-        return response
+
+def doc_type_extractor(doc_type: DocumentType) -> ToolDefinition:
+    """Return a doc-type-tailored extractor tool.
+
+    The canonical schema is shared across document types. This function
+    narrows the schema's ``required`` list to the sections a given document
+    type is expected to carry, so each extractor tool only forces the model
+    to populate the sections that document type actually contains.
+
+    Friction-notes warning: every entry in the per-type required list is a
+    license to fabricate when the document is silent. Pick what each document
+    type *carries*, not what would be nice to have.
+    """
+    schema = mortgage_data_schema()
+    schema["required"] = _required_sections_for(doc_type)
+    return {
+        "name": f"extract_{doc_type.value}",
+        "description": (
+            f"Extract structured mortgage data tailored to a {doc_type.value} "
+            "document. Emit null for any field not present in the document "
+            "instead of fabricating data. If a categorical value falls outside "
+            "the enum list, emit 'other' and populate the matching *_detail "
+            "field."
+        ),
+        "input_schema": schema,
+    }
 
 
-class Outcome(BaseModel):
-    stop_reason: str
-    final_text: str
-    tool_calls: list[str]
-    audit_entries: int
+def flag_for_review() -> ToolDefinition:
+    """Return the escape-hatch tool the model calls when it cannot extract.
+
+    Registered alongside the doc-type-specific extractor for Exercise 2's
+    ``tool_choice="any"`` extraction pass. The presence of this second tool
+    is what makes ``"any"`` meaningful — with only one tool registered, the
+    API behaves the same as forced.
+    """
+    return {
+        "name": "flag_for_review",
+        "description": (
+            "Escalate a document for human review when reliable extraction is "
+            "not possible, providing a clear reason."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                },
+            },
+            "required": ["reason"],
+        },
+    }
 
 
-def _content_to_wire(content: list[Any]) -> list[dict[str, Any]]:
-    wire: list[dict[str, Any]] = []
-    for block in content:
-        if getattr(block, "type", None) == "text":
-            wire.append({"type": "text", "text": block.text})
-        elif getattr(block, "type", None) == "tool_use":
-            wire.append(
-                {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
-            )
-    return wire
+def _required_sections_for(doc_type: DocumentType) -> list[str]:
+    """Which top-level sections must appear in the extractor's output.
+
+    A loan application document carries borrower, property, and loan details
+    together. An appraisal centres on the property. An income-verification
+    document identifies the borrower and reports their income; it typically
+    does not state the loan amount or describe the property.
+    """
+    if doc_type == DocumentType.LOAN_APPLICATION:
+        return ["borrower", "property", "loan"]
+    if doc_type == DocumentType.APPRAISAL:
+        return ["property"]
+    if doc_type == DocumentType.INCOME_VERIFICATION:
+        return ["borrower", "income"]
+    raise ValueError(f"Unsupported document type for extractor: {doc_type}")
 
 
-def run_agent(
-    *,
-    request: str,
-    runner: ModelRunner,
-    bridge: Bridge,
-    trail: AuditTrail,
-    clock: Clock | None = None,
-    caller_identity: str = "unknown",
-    system_prompt: str = SYSTEM_PROMPT,
-    max_iterations: int = MAX_ITERATIONS,
-) -> Outcome:
-    """Drive the model until it stops requesting tools. Returns a typed outcome."""
-    # TODO (LO-6 loop): drive the model with a stop_reason loop, routing every tool call
-    #   through the AuditedToolRunner gateway so it lands in the audit trail.
-    #   1. gateway = AuditedToolRunner(bridge, trail, clock or SystemClock(), caller_identity)
-    #   2. tools = bridge.anthropic_tools(); seed messages = [{"role":"user","content":request}]
-    #   3. loop up to max_iterations (a backstop only):
-    #        response = runner.create(system=system_prompt, messages=messages, tools=tools)
-    #        - if response.stop_reason != "tool_use": return Outcome(stop_reason, final text
-    #          joined from the text blocks, tool_calls, audit_entries=len(trail))  <- the
-    #          real termination is stop_reason == "end_turn", NOT the iteration cap.
-    #        - else: append the assistant turn (_content_to_wire), run each tool_use block
-    #          through gateway.run(name, input), append the tool_result blocks as the next
-    #          user message, and continue.
-    #   4. if the loop falls through, return an Outcome with stop_reason="max_iterations".
-    gateway = AuditedToolRunner(bridge, trail, clock or SystemClock(), caller_identity)
-    tools = bridge.anthropic_tools()
-    messages: list[dict[str, Any]] = [{"role": "user", "content": request}]
-    tool_calls: list[str] = []
-
-    for _ in range(max_iterations):
-        response = runner.create(system=system_prompt, messages=messages, tools=tools)
-        if response.stop_reason != "tool_use":
-            final_text = "".join(
-                block.text for block in response.content if getattr(block, "type", None) == "text"
-            )
-            return Outcome(
-                stop_reason=response.stop_reason,
-                final_text=final_text,
-                tool_calls=tool_calls,
-                audit_entries=len(trail),
-            )
-
-        messages.append({"role": "assistant", "content": _content_to_wire(response.content)})
-        tool_results: list[dict[str, Any]] = []
-        for block in response.content:
-            if getattr(block, "type", None) == "tool_use":
-                tool_calls.append(block.name)
-                result = gateway.run(block.name, dict(block.input))
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": json.dumps(result),
-                        "is_error": bool(result.get("is_error")),
-                    }
-                )
-        messages.append({"role": "user", "content": tool_results})
-
-    return Outcome(
-        stop_reason="max_iterations",
-        final_text="",
-        tool_calls=tool_calls,
-        audit_entries=len(trail),
-    )
+__all__ = [
+    "ToolDefinition",
+    "classify_document",
+    "doc_type_extractor",
+    "extract_mortgage_data",
+    "flag_for_review",
+]
