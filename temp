@@ -80,12 +80,7 @@ The stated monthly total ($5,100.00) does not equal the sum of the stated compon
 
 
 def classifier_system_prompt() -> str:
-    """System prompt for the classifier pass.
-
-    Provided as-is — the classifier prompt isn't load-bearing for Exercise 3's
-    LO. (You wrote and tested this in Exercise 2 against the placeholder
-    extractor prompts; the rules above don't apply to classify.)
-    """
+    """System prompt for the classifier pass."""
     return (
         "You are a document classifier for a mortgage lender. You will receive "
         "the text of a single mortgage-related document and must call the "
@@ -97,12 +92,7 @@ def classifier_system_prompt() -> str:
 
 
 def extractor_system_prompt(doc_type: DocumentType) -> str:
-    """Return the system prompt for the given document type's extractor.
-
-    All extractor prompts share the same normalization rules and few-shot
-    examples; the income-verification prompt additionally surfaces the full
-    explicit categorical criteria block.
-    """
+    """Return the system prompt for the given document type's extractor."""
     if doc_type is DocumentType.INCOME_VERIFICATION:
         return income_verification_system_prompt()
 
@@ -115,13 +105,7 @@ def extractor_system_prompt(doc_type: DocumentType) -> str:
 
 
 def income_verification_system_prompt() -> str:
-    """Return the income-verification extractor system prompt.
-
-    This is the canonical extractor prompt: it contains the verbatim null-
-    handling criterion as item #1, four numbered categorical criteria, the
-    shared :data:`NORMALIZATION_RULES`, and four contrastive few-shot examples
-    each with an inline ``<reasoning>`` block.
-    """
+    """Return the income-verification extractor system prompt."""
     intro = (
         "You are extracting structured fields for an income_verification mortgage document. "
         "Call extract_income_verification once with the extracted values, or call "
