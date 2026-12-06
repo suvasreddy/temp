@@ -136,8 +136,6 @@ actually drive the four subagents (`_invoke_root_cause`, `_invoke_report`,
 spawn helper is introduced in a later step. Coordinator.run currently returns empty fields,
 which is expected at this stage.
 """
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TypeVar
 
