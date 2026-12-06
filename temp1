@@ -1,321 +1,237 @@
 # =====================================================================
-# readers.py
+# manufacturing_qc/subagents.py
 # =====================================================================
-"""Source readers — adapters over differently-shaped evidence sources that all
-converge on the same `Claim` representation.
+"""Subagent definitions and the runner protocol.
 
-- `read_audit`     : structured supplier-audit JSON
-- `read_logistics` : semi-structured shipment CSV (metrics derived from rows)
-- `read_quality`   : internal quality records in SQLite
-- `read_news`      : unstructured prose, extracted via a `NewsExtractor`
-                     (the Anthropic SDK at runtime, a recorded fixture in tests)
+A `SubagentDefinition` is the static specification of one subagent's role: name,
+goal-oriented system prompt, the small set of tools it is permitted to use, and
+the Pydantic schema its output must conform to. The four definitions below are
+the canonical hub-and-spoke configuration for the QC pipeline.
 
-Readers return `ReaderResult` — errors are values, not exceptions — so a single
-unreadable source never aborts the investigation.
+Subagents are stateless and context-isolated — a runner invokes one with a scoped
+payload and receives a typed result. The runner protocol exists so the production
+Anthropic-SDK runner and test fakes are interchangeable.
 """
 from __future__ import annotations
 
-import csv
-import json
-import sqlite3
-from datetime import date
-from pathlib import Path
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Protocol
 
-from .models import Claim, FailureContext, ReaderResult
+from pydantic import BaseModel
 
-AUDIT = "supplier_audit"
-LOGISTICS = "logistics"
-QUALITY = "internal_quality"
-NEWS = "industry_news"
-
-
-def read_audit(path: str | Path) -> ReaderResult:
-    """Parse the structured supplier audit JSON into Claims."""
-    path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=AUDIT,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["request the audit report from the supplier"],
-            ),
-        )
-    doc = json.loads(path.read_text())
-    report_date = date.fromisoformat(doc["report_date"])
-    claims = [
-        Claim(
-            claim=m["statement"],
-            evidence=f"{m['label']}: {m['value']} {m['unit']} ({doc['period']})",
-            source=AUDIT,
-            source_date=report_date,
-            confidence=0.9,
-            metric_id=m["metric_id"],
-            value=float(m["value"]),
-            unit=m["unit"],
-        )
-        for m in doc["metrics"]
-    ]
-    return ReaderResult(source=AUDIT, ok=True, claims=claims)
+from manufacturing_qc.models import (
+    DefectClassification,
+    RootCauseHypothesis,
+    SubagentReport,
+    SupplierFindings,
+)
 
 
-def _logistics_claims(rows: list[dict[str, str]]) -> list[Claim]:
-    collection = max(date.fromisoformat(r["collection_date"]) for r in rows)
-    on_time = sum(1 for r in rows if r["on_time"].strip().lower() == "true")
-    on_time_rate = round(100.0 * on_time / len(rows), 1)
-    avg_lead = round(sum(int(r["lead_time_days"]) for r in rows) / len(rows), 1)
-    late = len(rows) - on_time
-    return [
-        Claim(
-            claim=f"On-time delivery measured {on_time_rate}% across {len(rows)} shipments.",
-            evidence=f"{on_time}/{len(rows)} shipments delivered on or before the promised date.",
-            source=LOGISTICS,
-            source_date=collection,
-            confidence=0.85,
-            metric_id="on_time_delivery_rate",
-            value=on_time_rate,
-            unit="percent",
-        ),
-        Claim(
-            claim=f"Average lead time was {avg_lead} days across {len(rows)} shipments.",
-            evidence=f"Mean of lead_time_days over {len(rows)} Q1 shipment records.",
-            source=LOGISTICS,
-            source_date=collection,
-            confidence=0.85,
-            metric_id="average_lead_time_days",
-            value=avg_lead,
-            unit="days",
-        ),
-        Claim(
-            claim=f"{late} of {len(rows)} shipments were late this quarter.",
-            evidence=f"Count of rows with on_time=false over {len(rows)} shipment records.",
-            source=LOGISTICS,
-            source_date=collection,
-            confidence=0.85,
-            metric_id="late_shipment_count",
-            value=float(late),
-            unit="shipments",
-        ),
-    ]
+@dataclass(frozen=True)
+class SubagentDefinition:
+    """One specialized subagent role."""
+
+    name: str
+    system_prompt: str
+    allowed_tools: tuple[str, ...]
+    output_schema: type[BaseModel]
 
 
-# Metrics only this source provides — used to report a coverage gap when it fails.
-LOGISTICS_EXCLUSIVE_METRICS = ("late_shipment_count",)
+class SubagentRunner(Protocol):
+    """Protocol implemented by the Anthropic runner and by test fakes."""
+
+    async def run(
+        self, subagent: SubagentDefinition, payload: Mapping[str, object]
+    ) -> BaseModel: ...
 
 
-def read_logistics(path: str | Path, *, fail_after: int | None = None) -> ReaderResult:
-    """Derive delivery metrics from the semi-structured shipment CSV.
-
-    `fail_after` simulates a source timeout after reading that many rows: the
-    reader returns `ok=False` with a `FailureContext` carrying the partial
-    results gathered before the failure — it does not raise.
-    """
-    path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=LOGISTICS,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["pull the shipment extract from the 3PL portal"],
-            ),
-        )
-    with path.open(newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    if not rows:
-        return ReaderResult(source=LOGISTICS, ok=True, claims=[])
-
-    if fail_after is not None and fail_after < len(rows):
-        partial = _logistics_claims(rows[:fail_after]) if fail_after > 0 else []
-        return ReaderResult(
-            source=LOGISTICS,
-            ok=False,
-            error=FailureContext(
-                failure_type="timeout",
-                attempted=f"read {len(rows)} shipment rows from {path}",
-                partial_results=partial,
-                alternatives=[
-                    "retry the 3PL extract",
-                    "proceed with available sources and annotate the gap",
-                ],
-            ),
-        )
-    return ReaderResult(source=LOGISTICS, ok=True, claims=_logistics_claims(rows))
+DEFECT_CLASSIFIER = SubagentDefinition(
+    name="defect_classifier",
+    system_prompt=(
+        "You are the defect-classification specialist for an electronics manufacturer. "
+        "Your goal is to convert a free-text defect description into a DefectClassification "
+        "using the BrightCircuit defect taxonomy (codes such as SOLDER-BRIDGE, COLD-JOINT, "
+        "TOMBSTONE, MISALIGN, CRACK, CORROSION) and assign a severity in "
+        "{low, medium, high, critical} based on production impact. Your output contract: "
+        "return JSON conforming to DefectClassification with fields defect_type (string), "
+        "severity (one of the four), and description_summary (one sentence). Do not propose "
+        "remediation. Do not look up supplier information. The coordinator handles routing."
+    ),
+    allowed_tools=(),
+    output_schema=DefectClassification,
+)
 
 
-def read_quality(path: str | Path) -> ReaderResult:
-    """Read internal quality records from SQLite."""
-    path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=QUALITY,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["query the incoming-inspection database directly"],
-            ),
-        )
-    conn = sqlite3.connect(path)
-    try:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT metric_id, label, value, unit, recorded_date, statement "
-            "FROM quality_metrics"
-        ).fetchall()
-    finally:
-        conn.close()
-    claims = [
-        Claim(
-            claim=r["statement"],
-            evidence=f"{r['label']}: {r['value']} {r['unit']}",
-            source=QUALITY,
-            source_date=date.fromisoformat(r["recorded_date"]),
-            confidence=0.88,
-            metric_id=r["metric_id"],
-            value=float(r["value"]),
-            unit=r["unit"],
-        )
-        for r in rows
-    ]
-    return ReaderResult(source=QUALITY, ok=True, claims=claims)
+SUPPLIER_DATA = SubagentDefinition(
+    name="supplier_data",
+    system_prompt=(
+        "You are the supplier-sourcing analyst. Your goal, given a list of component IDs, "
+        "is to look up each component's most recent lot in the components database via the "
+        "sqlite_lookup tool, collect prior incidents associated with each supplier, and "
+        "summarize cross-component sourcing patterns relevant to quality (e.g., shared lot, "
+        "repeated supplier with a history of incidents). Your output contract: return JSON "
+        "conforming to SupplierFindings with component_records (one entry per known "
+        "component) and supplier_incident_summary (one short paragraph). Do not classify "
+        "the defect. Do not author corrective actions."
+    ),
+    allowed_tools=("sqlite_lookup",),
+    output_schema=SupplierFindings,
+)
 
 
-class NewsExtractor(Protocol):
-    """Extracts structured claim dicts from one article's prose.
+ROOT_CAUSE = SubagentDefinition(
+    name="root_cause",
+    system_prompt=(
+        "You are the root-cause investigator. Given a DefectClassification and "
+        "SupplierFindings (either may be null on partial failure), your goal is to propose "
+        "ranked root-cause hypotheses, each citing specific evidence from the inputs. "
+        "Prefer hypotheses that explain multiple observations over coincidence. Your "
+        "output contract: return JSON conforming to RootCauseHypothesis with ranked_causes "
+        "(at least one Cause). Each Cause has text (one sentence), confidence in "
+        "{low, medium, high}, and cited_evidence — a list of short strings each of which "
+        "MUST begin with one of these input-field tokens: defect_classification, "
+        "supplier_findings, defect_type, severity, description_summary, component_records, "
+        "supplier_incident_summary, component_id, supplier, lot_id, received_at, "
+        "prior_incidents. Optionally include a brief qualifier after the token (e.g. "
+        "'defect_type=SOLDER-BRIDGE', 'component_records[0].supplier=Maple Components'). "
+        "Do not propose corrective actions — the report agent will."
+    ),
+    allowed_tools=(),
+    output_schema=RootCauseHypothesis,
+)
 
-    Implemented by `AnthropicNewsExtractor` (live SDK call) at runtime and by a
-    recorded-fixture extractor in tests. Returns a list of raw claim dicts
-    matching the `Claim` field names (plus `needs_identifier`/`candidates`).
-    """
 
-    def extract(self, article_text: str) -> list[dict[str, object]]: ...
-
-
-def read_news(path: str | Path, extractor: NewsExtractor) -> ReaderResult:
-    """Extract Claims from an unstructured news article via `extractor`.
-
-    A readable article that yields no supplier-relevant claims returns
-    `ok=True, claims=[]` (a valid empty result), distinct from a missing file
-    (`ok=False`). When the extractor surfaces an ambiguous entity match, the
-    resulting Claim carries `needs_identifier=True` and the candidate list —
-    the reader does not pick one heuristically.
-    """
-    path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=NEWS,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["re-fetch the article from the news source"],
-            ),
-        )
-    raw = extractor.extract(path.read_text())
-    claims = [
-        Claim(
-            claim=str(d["claim"]),
-            evidence=str(d["evidence"]),
-            source=NEWS,
-            source_date=date.fromisoformat(str(d["source_date"])),
-            confidence=float(d["confidence"]),  # type: ignore[arg-type]
-            metric_id=str(d["metric_id"]),
-            needs_identifier=bool(d.get("needs_identifier", False)),
-            candidates=tuple(d.get("candidates", []) or ()),  # type: ignore[arg-type]
-        )
-        for d in raw
-    ]
-    return ReaderResult(source=NEWS, ok=True, claims=claims)
+REPORT = SubagentDefinition(
+    name="report",
+    system_prompt=(
+        "You are the corrective-action report author. Given a RootCauseHypothesis and "
+        "the originating defect ID, your goal is to compose a corrective-action report "
+        "for the shift supervisor: actionable, specific, no padding. If the hypothesis "
+        "fails to address a dimension a supervisor would need (e.g., contains only "
+        "sourcing causes but no process causes for a process-related defect), populate "
+        "coverage_gap with a one-sentence description of what is missing so the "
+        "coordinator can re-investigate. Your output contract: return JSON conforming to "
+        "SubagentReport with corrective_actions (one or more actionable items, each "
+        "starting with an imperative verb) and coverage_gap (null if the hypothesis is "
+        "complete). Use the emit_report tool to finalize."
+    ),
+    allowed_tools=("emit_report",),
+    output_schema=SubagentReport,
+)
 
 
 # =====================================================================
-# coordinator.py
+# manufacturing_qc/coordinator.py
 # =====================================================================
-"""Coordinator — deterministic control-flow over the source readers.
+"""Hub-and-spoke coordinator.
 
-Runs each scoped reader, collects successful claims into shared memory, and hands
-them to synthesis. Error propagation is local-recovery: a reader that fails
-returns a `ReaderResult` with structured `FailureContext`; the coordinator
-proceeds on the remaining sources and annotates the gap in the briefing rather
-than aborting. Only successful claims are written to shared memory — failures are
-recorded as coverage gaps, not vectorized.
+The coordinator owns all inter-subagent communication. Subagents never call each
+other; every handoff is mediated here.
 
-This is intentionally a plain control-flow function, not an LLM-driven
-orchestrator (multi-agent orchestration is a separate module).
+At this stage the coordinator skeleton is in place: it accepts a runner, accepts a
+DefectReport, and returns a CorrectiveActionReport. The helper methods that will
+actually drive the four subagents (`_invoke_root_cause`, `_invoke_report`,
+`build_root_cause_payload`) are given to you below as infrastructure; the parallel
+spawn helper is introduced in a later step. Coordinator.run currently returns empty fields,
+which is expected at this stage.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from pathlib import Path
+from collections.abc import Mapping
+from typing import TypeVar
 
-from .memory import SharedMemory
-from .models import ReaderResult
-from .readers import (
-    LOGISTICS_EXCLUSIVE_METRICS,
-    NewsExtractor,
-    read_audit,
-    read_logistics,
-    read_news,
-    read_quality,
+from pydantic import BaseModel
+
+from manufacturing_qc.models import (
+    CorrectiveActionReport,
+    DefectClassification,
+    DefectReport,
+    RootCauseHypothesis,
+    SubagentReport,
+    SupplierFindings,
 )
-from .synthesis import Briefing, build_briefing
+from manufacturing_qc.subagents import (
+    DEFECT_CLASSIFIER,
+    REPORT,
+    ROOT_CAUSE,
+    SUPPLIER_DATA,
+    SubagentRunner,
+)
 
-# Metrics each source is the sole expected provider of (for gap attribution).
-EXCLUSIVE_METRICS = {"logistics": LOGISTICS_EXCLUSIVE_METRICS}
+_M = TypeVar("_M", bound=BaseModel)
+
+SCOPE_COVERAGE: dict[str, str] = {
+    DEFECT_CLASSIFIER.name: "defect-type",
+    SUPPLIER_DATA.name: "sourcing",
+    ROOT_CAUSE.name: "root-cause",
+    REPORT.name: "corrective-action",
+}
+"""Maps each subagent to the dimension of defect analysis it owns. The four
+dimensions are exhaustive for this scope; see PRD section 4 AC-01-06."""
 
 
-@dataclass
-class InvestigationResult:
-    briefing: Briefing
-    reader_results: list[ReaderResult]
+class Coordinator:
+    """Hub of the hub-and-spoke multi-agent system."""
+
+    def __init__(self, runner: SubagentRunner) -> None:
+        self._runner = runner
+
+    async def run(self, report: DefectReport) -> CorrectiveActionReport:
+        return CorrectiveActionReport(
+            defect_id=report.defect_id,
+            corrective_actions=[],
+            coverage_gap=None,
+            refinement_rounds=0,
+            partial_failures=[],
+        )
+
+    async def _invoke_root_cause(
+        self,
+        classification: DefectClassification,
+        supplier_findings: SupplierFindings | None,
+    ) -> RootCauseHypothesis:
+        payload = build_root_cause_payload(
+            classification.model_dump(),
+            supplier_findings.model_dump() if supplier_findings is not None else None,
+        )
+        result = await self._runner.run(ROOT_CAUSE, payload)
+        return _expect(result, RootCauseHypothesis)
+
+    async def _invoke_report(
+        self,
+        defect_id: str,
+        hypothesis: RootCauseHypothesis,
+        partial_failures: list[str],
+    ) -> SubagentReport:
+        payload = {
+            "defect_id": defect_id,
+            "root_cause_hypothesis": hypothesis.model_dump(),
+            "partial_failures": list(partial_failures),
+        }
+        result = await self._runner.run(REPORT, payload)
+        return _expect(result, SubagentReport)
 
 
-def investigate(
-    supplier: str,
-    data_dir: str | Path,
-    extractor: NewsExtractor,
-    *,
-    simulate_logistics_timeout: bool = False,
-    logistics_fail_after: int = 5,
-    memory: SharedMemory | None = None,
-) -> InvestigationResult:
-    data_dir = Path(data_dir)
-    results: list[ReaderResult] = [
-        read_audit(data_dir / "audit.json"),
-        read_logistics(
-            data_dir / "logistics.csv",
-            fail_after=logistics_fail_after if simulate_logistics_timeout else None,
+def build_root_cause_payload(
+    defect_classification: Mapping[str, object],
+    supplier_findings: Mapping[str, object] | None,
+) -> dict[str, object]:
+    """Compose the structured payload handed to the root-cause subagent.
+
+    At this stage the inputs are forwarded as-is; a later step tightens the contract by
+    validating each input against its Pydantic schema before the call.
+    """
+    return {
+        "defect_classification": dict(defect_classification),
+        "supplier_findings": (
+            dict(supplier_findings) if supplier_findings is not None else None
         ),
-        read_quality(data_dir / "quality.sqlite"),
-    ]
-    for article in sorted((data_dir / "news").glob("*.txt")):
-        results.append(read_news(article, extractor))
+    }
 
-    ok_claims = [c for r in results if r.ok for c in r.claims]
-    present = {c.metric_id for c in ok_claims}
 
-    unavailable: dict[str, str] = {}
-    unavailable_sources: list[str] = []
-    for r in results:
-        if r.ok or r.error is None:
-            continue
-        reason = f"{r.source} unavailable ({r.error.failure_type})"
-        unavailable_sources.append(reason)
-        for metric_id in EXCLUSIVE_METRICS.get(r.source, ()):
-            if metric_id not in present:
-                unavailable[metric_id] = f"{r.error.failure_type} reading {r.source}"
-
-    mem = memory if memory is not None else SharedMemory()
-    mem.add_claims(ok_claims)  # only successful claims are vectorized
-    briefing = build_briefing(
-        supplier,
-        ok_claims,
-        mem,
-        unavailable=unavailable,
-        unavailable_sources=unavailable_sources,
-    )
-    return InvestigationResult(briefing=briefing, reader_results=results)
+def _expect(value: BaseModel | BaseException, schema: type[_M]) -> _M:
+    if not isinstance(value, schema):
+        got = type(value).__name__
+        raise TypeError(f"runner returned {got}, expected {schema.__name__}")
+    return value
