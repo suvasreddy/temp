@@ -1,3 +1,284 @@
-python -m shift_monitor run-shift --shift C --since 2026-04-01T00:00:00Z \
-  --warm-db data/warm.sqlite \
-  --recorded-response fixtures/recorded_responses/shift_C_2026-04-30.json
+"""Structured tool-result contract shared by every inventory tool.
+
+The serialized JSON uses the MCP camelCase convention (``isError``, ``errorCategory``,
+``isRetryable``) so it reads identically on the wire to the MCP protocol. Python attributes
+stay snake_case. The agent/bridge layer (see :mod:`inventory_agent.bridge`) maps ``isError``
+to the Anthropic Messages API's snake_case ``is_error`` tool_result field.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ErrorCategory(StrEnum):
+    """MCP error categories that drive an agent's recovery decision."""
+
+    TRANSIENT = "transient"
+    VALIDATION = "validation"
+    BUSINESS = "business"
+    PERMISSION = "permission"
+
+
+# TODO: Only transient failures are worth retrying. Build the set of retryable categories so
+# is_retryable can be derived from the category, not set by hand at every call site.
+_RETRYABLE: set[ErrorCategory] = {ErrorCategory.TRANSIENT}
+
+
+class ToolResult(BaseModel):
+    """Uniform result envelope returned by every tool handler.
+
+    Success: ``is_error`` is False and ``data`` carries the pruned payload.
+    Failure: ``is_error`` is True with a populated category, retryability and message.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, use_enum_values=False)
+
+    is_error: bool = Field(serialization_alias="isError")
+    data: dict[str, Any] | None = Field(default=None)
+    error_category: ErrorCategory | None = Field(default=None, serialization_alias="errorCategory")
+    is_retryable: bool | None = Field(default=None, serialization_alias="isRetryable")
+    message: str | None = Field(default=None)
+
+    @classmethod
+    def ok(cls, data: dict[str, Any]) -> ToolResult:
+        # TODO: Build a success envelope. A success has no error and carries only the data
+        # payload (no category, no retryability, no message).
+        return cls(
+            is_error=False,
+            data=data,
+            error_category=None,
+            is_retryable=None,
+            message=None,
+        )
+
+    @classmethod
+    def fail(cls, category: ErrorCategory, message: str) -> ToolResult:
+        # TODO: Build a failure envelope. Set is_error, record the category and message, and
+        # derive is_retryable from the category (use _RETRYABLE) rather than passing it in.
+        retryable = category in _RETRYABLE
+        return cls(
+            is_error=True,
+            data=None,
+            error_category=category,
+            is_retryable=retryable,
+            message=message,
+        )
+
+    def to_wire(self) -> dict[str, Any]:
+        """Serialize to the camelCase dict an MCP client receives."""
+        # TODO: Serialize using the camelCase aliases (isError/errorCategory/isRetryable) and
+        # drop fields that are None so a success result carries no empty error fields.
+        return self.model_dump(by_alias=True, exclude_none=True)
+
+
+======
+
+
+
+"""Structured escalation handoff.
+
+When the agent halts on a permission error it must emit a compact, structured summary for a
+human approver, not dump the raw transcript.
+"""
+
+from __future__ import annotations
+
+from pydantic import BaseModel
+
+
+class Escalation(BaseModel):
+    """Compact handoff payload produced when an action is blocked and needs human approval."""
+
+    sku: str
+    requested_change: str
+    root_cause: str
+    recommended_action: str
+
+
+def build_escalation(sku: str, requested_change: str, root_cause: str) -> Escalation:
+    """Build the escalation payload for a blocked, approval-gated action."""
+    # TODO: Return a compact Escalation. Carry the sku, the requested change, the root cause, and
+    # a recommended_action telling a human what to do next (route to a manager, then retry).
+    next_step = (
+        f"Route {sku} ({requested_change}) to a manager for approval, "
+        "then retry the operation once approved."
+    )
+    return Escalation(
+        sku=sku,
+        requested_change=requested_change,
+        root_cause=root_cause,
+        recommended_action=next_step,
+    )
+
+
+============
+
+
+"""Inventory domain service.
+
+Pure, synchronous business logic over a local inventory dataset. Every public method returns
+a :class:`ToolResult`; no exception crosses the method boundary. The MCP server (see
+:mod:`inventory_agent.server`) wraps these methods as tools.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from inventory_agent.errors import ErrorCategory, ToolResult
+
+DEFAULT_DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "inventory.json"
+
+_SKU_PATTERN = re.compile(r"^SKU-\d{4}$")
+
+
+class InventoryService:
+    """In-memory inventory state loaded from a JSON dataset."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._warehouses: dict[str, Any] = data["warehouses"]
+        self._products: dict[str, Any] = data["products"]
+
+    @classmethod
+    def from_file(cls, path: Path | None = None) -> InventoryService:
+        raw = json.loads((path or DEFAULT_DATA_PATH).read_text())
+        return cls(raw)
+
+    # -- validation helpers ------------------------------------------------------------
+
+    def _resolve_product(self, sku: str) -> tuple[dict[str, Any] | None, ToolResult | None]:
+        """Return (product, None) or (None, validation_error)."""
+        # TODO: A malformed SKU and an unknown SKU are both VALIDATION failures. Return a
+        # (None, ToolResult.fail(...)) pair for each, or (product, None) when the SKU resolves.
+        if _SKU_PATTERN.fullmatch(sku) is None:
+            return None, ToolResult.fail(
+                ErrorCategory.VALIDATION,
+                f"Invalid SKU format: '{sku}'. Expected 'SKU-XXXX' with four digits.",
+            )
+        if sku not in self._products:
+            return None, ToolResult.fail(
+                ErrorCategory.VALIDATION,
+                f"No product record exists for SKU '{sku}'.",
+            )
+        return self._products[sku], None
+
+    def _check_warehouse(self, warehouse_id: str) -> ToolResult | None:
+        """Return a validation error if the warehouse id is unknown, else None."""
+        # TODO: An unknown warehouse id is a VALIDATION failure; a known one returns None.
+        if warehouse_id not in self._warehouses:
+            return ToolResult.fail(
+                ErrorCategory.VALIDATION,
+                f"Warehouse '{warehouse_id}' was not found in inventory records.",
+            )
+        return None
+
+    # -- tool handlers -----------------------------------------------------------------
+
+    def check_stock(self, sku: str, warehouse_id: str) -> ToolResult:
+        # TODO: Read-only lookup. Validate the SKU and warehouse, treat an offline warehouse as
+        # a TRANSIENT failure, and return ToolResult.ok with the quantity. A SKU with zero units
+        # is a SUCCESS with quantity 0, not an error.
+        product, sku_err = self._resolve_product(sku)
+        if sku_err is not None or product is None:
+            return sku_err or ToolResult.fail(ErrorCategory.VALIDATION, f"Unknown SKU '{sku}'.")
+
+        wh_err = self._check_warehouse(warehouse_id)
+        if wh_err is not None:
+            return wh_err
+
+        warehouse = self._warehouses[warehouse_id]
+        if warehouse.get("status") != "online":
+            return ToolResult.fail(
+                ErrorCategory.TRANSIENT,
+                f"Warehouse '{warehouse_id}' is currently offline; retry once connectivity recovers.",
+            )
+
+        units = int(product.get("stock", {}).get(warehouse_id, 0))
+        return ToolResult.ok({"sku": sku, "warehouse_id": warehouse_id, "quantity": units})
+
+    def update_price(self, sku: str, new_price: float, manager_approved: bool) -> ToolResult:
+        # TODO: A non-positive price is VALIDATION. Without manager approval, block the mutation
+        # BEFORE changing anything and return a PERMISSION failure. Only mutate once approved,
+        # then return ToolResult.ok with previous and new price.
+        product, sku_err = self._resolve_product(sku)
+        if sku_err is not None or product is None:
+            return sku_err or ToolResult.fail(ErrorCategory.VALIDATION, f"Unknown SKU '{sku}'.")
+
+        if new_price <= 0:
+            return ToolResult.fail(
+                ErrorCategory.VALIDATION,
+                f"Price must be greater than zero; received {new_price}.",
+            )
+
+        if not manager_approved:
+            return ToolResult.fail(
+                ErrorCategory.PERMISSION,
+                f"Manager approval is required before updating price for {sku}; state left unchanged.",
+            )
+
+        old_price = product["price"]
+        product["price"] = new_price
+        return ToolResult.ok({"sku": sku, "previous_price": old_price, "new_price": new_price})
+
+    def process_return(self, sku: str, order_id: str, days_since_purchase: int) -> ToolResult:
+        # TODO: Negative days is VALIDATION. A return past the SKU's return window is a BUSINESS
+        # failure (a valid request the business rejects). Otherwise return ToolResult.ok with an
+        # RMA id.
+        product, sku_err = self._resolve_product(sku)
+        if sku_err is not None or product is None:
+            return sku_err or ToolResult.fail(ErrorCategory.VALIDATION, f"Unknown SKU '{sku}'.")
+
+        if days_since_purchase < 0:
+            return ToolResult.fail(
+                ErrorCategory.VALIDATION,
+                f"days_since_purchase cannot be negative; received {days_since_purchase}.",
+            )
+
+        max_days = product["return_window_days"]
+        if days_since_purchase > max_days:
+            return ToolResult.fail(
+                ErrorCategory.BUSINESS,
+                f"Order {order_id} for {sku} is outside the {max_days}-day return policy ({days_since_purchase} days elapsed).",
+            )
+
+        return ToolResult.ok(
+            {
+                "sku": sku,
+                "order_id": order_id,
+                "rma_id": f"RMA-{order_id}-{sku}",
+            }
+        )
+
+    def flag_shrinkage(self, sku: str, warehouse_id: str, suspected_units: int) -> ToolResult:
+        # TODO: Validate the SKU and warehouse. suspected_units must be a positive integer
+        # (VALIDATION otherwise). Return ToolResult.ok with a shrinkage case id.
+        _, sku_err = self._resolve_product(sku)
+        if sku_err is not None:
+            return sku_err
+
+        wh_err = self._check_warehouse(warehouse_id)
+        if wh_err is not None:
+            return wh_err
+
+        if suspected_units <= 0:
+            return ToolResult.fail(
+                ErrorCategory.VALIDATION,
+                f"suspected_units must be a positive integer; received {suspected_units}.",
+            )
+
+        return ToolResult.ok(
+            {
+                "sku": sku,
+                "warehouse_id": warehouse_id,
+                "suspected_units": suspected_units,
+                "case_id": f"SHRINK-{warehouse_id}-{sku}",
+            }
+        )
+
