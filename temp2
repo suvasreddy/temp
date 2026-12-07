@@ -1,3 +1,8 @@
+.venv/bin/policy-extractor pipeline data/policies/ --routing-out routing_decisions.json | tee "$SYS1_DIR/pipeline-run.txt"
+cp routing_decisions.json "$SYS1_DIR/"
+
+
+
 # Make sure you are at the workspace root first
 pwd
 
