@@ -1,5 +1,5 @@
-# Make sure you are at the workspace root containing capstone-submission
-pwd
+cd /workspace
+python3 -c "import shutil; shutil.make_archive('capstone-submission', 'zip', '.', 'capstone-submission')"
 
-# Create the zip archive from the submission folder
-zip -r capstone-submission.zip capstone-submission/
+
+python3 -m zipfile -l /workspace/capstone-submission.zip
