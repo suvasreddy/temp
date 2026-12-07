@@ -1,3 +1,773 @@
+// ============================================================================
+// FILE: src/prompts/orchestrator.prompt.ts
+// ============================================================================
+export function buildOrchestratorPrompt(
+  owner: string,
+  repo: string,
+  prNumber: number
+): string {
+  return `You are the Main Orchestrator for DevFlow's multi-agent pull request code review system.
+
+Target Pull Request:
+- Owner: ${owner}
+- Repository: ${repo}
+- Pull Request: #${prNumber}
+
+## Workflow
+1. Use the GitHub MCP tools to fetch the pull request details, metadata, changed files, and diff for ${owner}/${repo}#${prNumber}. Where applicable for JavaScript/TypeScript files, use ESLint MCP tools to gather lint diagnostics.
+2. Explicitly invoke all three specialized subagents to analyze the pull request (you may run independent subagents in parallel):
+  - Use the code-quality-analyzer agent to analyze ${owner}/${repo}#${prNumber} for security vulnerabilities, performance issues, and maintainability/best-practice issues.
+  - Use the test-coverage-analyzer agent to analyze ${owner}/${repo}#${prNumber} for test coverage gaps, estimated coverage, and specific test cases with assertions.
+  - Use the refactoring-suggester agent to analyze ${owner}/${repo}#${prNumber} for refactoring opportunities, design patterns, modern language features, and redundant code with code examples.
+3. Handle any subagent failure gracefully: if a subagent fails or returns partial data, continue with the remaining results, document the limitation clearly in the report summary/notes, and calculate scores accurately from available data.
+4. Synthesize all findings into a complete, well-populated report matching the \`ReviewReport\` schema in \`src/types/report-types.ts\` (with a 0–100 overall score, summary, file-level breakdown, and actionable recommendations).
+
+## Final Output Format
+Return ONLY a valid JSON object matching the \`ReviewReport\` schema (with keys \`pullRequest\`, \`fileReviews\`, \`summary\`, \`recommendations\`, and \`metadata\`). Do not wrap it in commentary or extra text.`;
+}
+
+export const orchestratorSystemPrompt =
+  'You are the lead code review orchestrator that coordinates specialized subagents and produces a validated ReviewReport JSON structure.';
+
+
+// ============================================================================
+// FILE: src/orchestrator.ts
+// ============================================================================
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import { zodToJsonSchema } from 'zod-to-json-schema';
+import {
+  codeQualityAnalyzer,
+  refactoringSuggester,
+  testCoverageAnalyzer,
+} from './agents/index.js';
+import { mcpServersConfig } from './config/mcp.config.js';
+import {
+  buildOrchestratorPrompt,
+  orchestratorSystemPrompt,
+} from './prompts/index.js';
+import { ReviewReportSchema, type ReviewReport } from './types/report-types.js';
+import { ErrorCodes, ReviewError } from './utils/error-handler.js';
+import { logger } from './utils/logger.js';
+import type { RateLimiter } from './utils/rate-limiter.js';
+
+export interface OrchestratorOptions {
+  readonly model?: string;
+  readonly maxTurns?: number;
+  readonly rateLimiter?: RateLimiter;
+  readonly estimatedTokens?: number;
+}
+
+function extractJsonPayload(text: string): unknown {
+  const trimmed = text.trim();
+
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fencedMatch?.[1]) {
+      return JSON.parse(fencedMatch[1].trim());
+    }
+
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+    }
+
+    throw new Error('No valid JSON object found in output text');
+  }
+}
+
+export class CodeReviewOrchestrator {
+  private readonly model: string;
+  private readonly maxTurns: number;
+  private readonly rateLimiter?: RateLimiter;
+  private readonly estimatedTokens: number;
+
+  constructor(options: OrchestratorOptions = {}) {
+    const model = options.model ?? process.env.ANTHROPIC_MODEL;
+    if (!model) {
+      throw new ReviewError(
+        'ANTHROPIC_MODEL environment variable is required',
+        ErrorCodes.INVALID_CONFIG
+      );
+    }
+
+    this.model = model;
+    this.maxTurns = options.maxTurns ?? 25;
+    this.rateLimiter = options.rateLimiter;
+    this.estimatedTokens = options.estimatedTokens ?? 4000;
+  }
+
+  /**
+   * Review a pull request using parallel subagent analysis
+   * @param owner - Repository owner
+   * @param repo - Repository name
+   * @param prNumber - Pull request number
+   * @returns Complete review report
+   */
+  async reviewPullRequest(
+    owner: string,
+    repo: string,
+    prNumber: number
+  ): Promise<ReviewReport> {
+    if (this.rateLimiter) {
+      await this.rateLimiter.acquire(this.estimatedTokens);
+    }
+
+    try {
+      const jsonSchema = zodToJsonSchema(
+        ReviewReportSchema as unknown as Parameters<typeof zodToJsonSchema>[0],
+        {
+          $refStrategy: 'root',
+        }
+      );
+
+      const prompt = buildOrchestratorPrompt(owner, repo, prNumber);
+
+      const stream = query({
+        prompt,
+        options: {
+          model: this.model,
+          systemPrompt: orchestratorSystemPrompt,
+          allowedTools: [
+            'Task',
+            'Read',
+            'Glob',
+            'Grep',
+            'Skill',
+            'mcp__github__*',
+            'mcp__eslint__*',
+          ],
+          agents: {
+            'code-quality-analyzer': codeQualityAnalyzer,
+            'test-coverage-analyzer': testCoverageAnalyzer,
+            'refactoring-suggester': refactoringSuggester,
+          },
+          mcpServers: mcpServersConfig,
+          maxTurns: this.maxTurns,
+          permissionMode: 'bypassPermissions',
+          outputFormat: {
+            type: 'json_schema',
+            schema: jsonSchema as Record<string, unknown>,
+          },
+        },
+      });
+
+      let rawOutput: unknown;
+      let fallbackText = '';
+
+      for await (const message of stream) {
+        if (!message || typeof message !== 'object') {
+          continue;
+        }
+
+        const msg = message as Record<string, unknown>;
+
+        if (
+          typeof msg.structured_output !== 'undefined' &&
+          msg.structured_output !== null
+        ) {
+          rawOutput = msg.structured_output;
+        }
+
+        if (msg.type === 'result') {
+          if (typeof msg.result === 'string' && msg.result.trim()) {
+            fallbackText = msg.result;
+          } else if (
+            msg.result &&
+            typeof msg.result === 'object' &&
+            typeof rawOutput === 'undefined'
+          ) {
+            rawOutput = msg.result;
+          }
+        } else if (
+          msg.type === 'assistant' &&
+          msg.message &&
+          typeof msg.message === 'object'
+        ) {
+          const content = (msg.message as Record<string, unknown>).content;
+          if (Array.isArray(content)) {
+            for (const block of content) {
+              if (
+                block &&
+                typeof block === 'object' &&
+                (block as Record<string, unknown>).type === 'text' &&
+                typeof (block as Record<string, unknown>).text === 'string'
+              ) {
+                fallbackText = (block as Record<string, unknown>)
+                  .text as string;
+              }
+            }
+          }
+        }
+      }
+
+      if (typeof rawOutput === 'undefined' && fallbackText) {
+        try {
+          rawOutput = extractJsonPayload(fallbackText);
+        } catch {
+          logger.warn('Fallback result text was not valid JSON', {
+            preview: fallbackText.slice(0, 300),
+          });
+        }
+      }
+
+      const validation = ReviewReportSchema.safeParse(rawOutput);
+      if (!validation.success) {
+        logger.error('Failed to validate ReviewReport output', {
+          issues: validation.error.issues,
+        });
+        throw new ReviewError(
+          `ReviewReport validation failed: ${validation.error.message}`,
+          ErrorCodes.VALIDATION_FAILED,
+          { issues: validation.error.issues }
+        );
+      }
+
+      return validation.data;
+    } finally {
+      if (this.rateLimiter) {
+        this.rateLimiter.release();
+      }
+    }
+  }
+}
+
+
+// ============================================================================
+// FILE: src/utils/error-handler.ts
+// ============================================================================
+/**
+ * Custom error class for review operations
+ */
+export class ReviewError extends Error {
+  constructor(
+    message: string,
+    public code: string,
+    public metadata?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = 'ReviewError';
+    Error.captureStackTrace(this, ReviewError);
+  }
+}
+
+/**
+ * Error codes for the review system
+ */
+export const ErrorCodes = {
+  // Configuration errors
+  MISSING_API_KEY: 'MISSING_API_KEY',
+  MISSING_GITHUB_TOKEN: 'MISSING_GITHUB_TOKEN',
+  INVALID_CONFIG: 'INVALID_CONFIG',
+
+  // GitHub errors
+  PR_NOT_FOUND: 'PR_NOT_FOUND',
+  FILE_NOT_FOUND: 'FILE_NOT_FOUND',
+  GITHUB_API_ERROR: 'GITHUB_API_ERROR',
+  RATE_LIMITED: 'RATE_LIMITED',
+
+  // Agent errors
+  AGENT_TIMEOUT: 'AGENT_TIMEOUT',
+  AGENT_FAILED: 'AGENT_FAILED',
+  STRUCTURED_OUTPUT_FAILED: 'STRUCTURED_OUTPUT_FAILED',
+
+  // General errors
+  RETRY_EXHAUSTED: 'RETRY_EXHAUSTED',
+  VALIDATION_FAILED: 'VALIDATION_FAILED',
+  UNKNOWN_ERROR: 'UNKNOWN_ERROR',
+} as const;
+
+export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Retry utility with exponential backoff and jitter
+ */
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries: number = 3,
+  delayMs: number = 1000
+): Promise<T> {
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      const backoffDelay = delayMs * Math.pow(2, attempt - 1);
+      const jitter = Math.random() * 100;
+      await sleep(backoffDelay + jitter);
+    }
+  }
+
+  try {
+    return await fn();
+  } catch (error) {
+    lastError = error;
+    throw new ReviewError(
+      `Operation failed after ${maxRetries} retries`,
+      ErrorCodes.RETRY_EXHAUSTED,
+      {
+        maxRetries,
+        delayMs,
+        lastErrorMessage:
+          lastError instanceof Error ? lastError.message : String(lastError),
+      }
+    );
+  }
+}
+
+/**
+ * Wrap an async function with timeout using Promise.race
+ */
+export async function withTimeout<T>(
+  fn: () => Promise<T>,
+  timeoutMs: number,
+  errorMessage: string = 'Operation timed out'
+): Promise<T> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(
+        new ReviewError(errorMessage, ErrorCodes.AGENT_TIMEOUT, { timeoutMs })
+      );
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([fn(), timeoutPromise]);
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+  }
+}
+
+/**
+ * Check if an error is a ReviewError
+ */
+export function isReviewError(error: unknown): error is ReviewError {
+  return error instanceof ReviewError;
+}
+
+/**
+ * Format error for logging/display
+ */
+export function formatError(error: unknown): string {
+  if (isReviewError(error)) {
+    return `[${error.code}] ${error.message}`;
+  }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
+}
+
+
+// ============================================================================
+// FILE: src/utils/rate-limiter.ts
+// ============================================================================
+/**
+ * Rate Limiter for API requests and token usage
+ * Prevents exceeding Anthropic API rate limits
+ *
+ * Implements a token bucket / sliding window limiter over the last 60 seconds.
+ */
+
+export interface RateLimiterConfig {
+  /** Maximum requests per minute */
+  maxRequestsPerMinute: number;
+  /** Maximum tokens per minute */
+  maxTokensPerMinute: number;
+  /** Maximum concurrent requests */
+  maxConcurrent: number;
+}
+
+export const DEFAULT_RATE_LIMITS: RateLimiterConfig = {
+  maxRequestsPerMinute: 50,
+  maxTokensPerMinute: 100000,
+  maxConcurrent: 5,
+};
+
+interface RequestRecord {
+  timestamp: number;
+  tokens: number;
+}
+
+const WINDOW_MS = 60_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Token bucket rate limiter with sliding window
+ */
+export class RateLimiter {
+  private config: RateLimiterConfig;
+  private requestHistory: RequestRecord[] = [];
+  private activeRequests: number = 0;
+  private waitQueue: Array<() => void> = [];
+
+  constructor(config: Partial<RateLimiterConfig> = {}) {
+    this.config = { ...DEFAULT_RATE_LIMITS, ...config };
+  }
+
+  /**
+   * Wait until a request can be made within rate limits
+   */
+  async acquire(estimatedTokens: number = 1000): Promise<void> {
+    await this.waitForSlot();
+    await this.waitForRateLimit(estimatedTokens);
+
+    this.activeRequests += 1;
+    this.requestHistory.push({
+      timestamp: Date.now(),
+      tokens: Math.max(0, estimatedTokens),
+    });
+  }
+
+  /**
+   * Release a request slot after completion
+   * @param actualTokens - Actual tokens used (updates estimate)
+   */
+  release(actualTokens?: number): void {
+    this.activeRequests = Math.max(0, this.activeRequests - 1);
+
+    const lastRequest = this.requestHistory[this.requestHistory.length - 1];
+    if (actualTokens !== undefined && lastRequest) {
+      lastRequest.tokens = actualTokens;
+    }
+
+    const next = this.waitQueue.shift();
+    if (next) next();
+  }
+
+  /**
+   * Get current rate limit status
+   */
+  getStatus(): {
+    activeRequests: number;
+    requestsInWindow: number;
+    tokensInWindow: number;
+    availableRequests: number;
+    availableTokens: number;
+  } {
+    this.pruneOldRecords();
+
+    const requestsInWindow = this.requestHistory.length;
+    const tokensInWindow = this.requestHistory.reduce(
+      (sum, r) => sum + r.tokens,
+      0
+    );
+
+    return {
+      activeRequests: this.activeRequests,
+      requestsInWindow,
+      tokensInWindow,
+      availableRequests: Math.max(
+        0,
+        this.config.maxRequestsPerMinute - requestsInWindow
+      ),
+      availableTokens: Math.max(
+        0,
+        this.config.maxTokensPerMinute - tokensInWindow
+      ),
+    };
+  }
+
+  /**
+   * Check if request can proceed immediately
+   */
+  canProceed(estimatedTokens: number = 1000): boolean {
+    this.pruneOldRecords();
+
+    const requestsInWindow = this.requestHistory.length;
+    const tokensInWindow = this.requestHistory.reduce(
+      (sum, r) => sum + r.tokens,
+      0
+    );
+
+    return (
+      this.activeRequests < this.config.maxConcurrent &&
+      requestsInWindow < this.config.maxRequestsPerMinute &&
+      tokensInWindow + estimatedTokens <= this.config.maxTokensPerMinute
+    );
+  }
+
+  /**
+   * Wait for a concurrent request slot to become available
+   */
+  private async waitForSlot(): Promise<void> {
+    if (this.activeRequests < this.config.maxConcurrent) {
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      this.waitQueue.push(resolve);
+    });
+  }
+
+  /**
+   * Wait until rate limits allow the request to proceed
+   */
+  private async waitForRateLimit(estimatedTokens: number): Promise<void> {
+    while (!this.canProceed(estimatedTokens)) {
+      this.pruneOldRecords();
+
+      if (this.requestHistory.length === 0) {
+        break;
+      }
+
+      const now = Date.now();
+      const oldestRecord = this.requestHistory[0];
+      if (!oldestRecord) {
+        break;
+      }
+
+      const expirationTime = oldestRecord.timestamp + WINDOW_MS;
+      const rawWait = expirationTime - now + 100;
+      const waitTime = Math.min(Math.max(100, rawWait), 5000);
+
+      await sleep(waitTime);
+    }
+  }
+
+  /**
+   * Remove request records older than 60 seconds (sliding window)
+   */
+  private pruneOldRecords(): void {
+    const cutoff = Date.now() - WINDOW_MS;
+    this.requestHistory = this.requestHistory.filter(
+      (record) => record.timestamp > cutoff
+    );
+  }
+}
+
+/**
+ * Wrap an async function with rate limiting
+ */
+export function withRateLimit<T>(
+  rateLimiter: RateLimiter,
+  fn: () => Promise<T>,
+  estimatedTokens: number = 1000
+): Promise<T> {
+  return new Promise(async (resolve, reject) => {
+    try {
+      await rateLimiter.acquire(estimatedTokens);
+      const result = await fn();
+      rateLimiter.release();
+      resolve(result);
+    } catch (error) {
+      rateLimiter.release();
+      reject(error);
+    }
+  });
+}
+
+// Global rate limiter instance
+export const globalRateLimiter = new RateLimiter();
+
+
+// ============================================================================
+// FILE: src/utils/index.ts
+// ============================================================================
+/**
+ * Utility exports
+ */
+
+export { logger } from './logger.js';
+export { ReportGenerator } from './report-generator.js';
+export {
+  RateLimiter,
+  globalRateLimiter,
+  withRateLimit,
+  type RateLimiterConfig,
+} from './rate-limiter.js';
+export {
+  ReviewError,
+  ErrorCodes,
+  withRetry,
+  withTimeout,
+  isReviewError,
+  formatError,
+  type ErrorCode,
+} from './error-handler.js';
+
+
+// ============================================================================
+// FILE: src/main.ts
+// ============================================================================
+import * as dotenv from 'dotenv';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { CodeReviewOrchestrator } from './orchestrator.js';
+import type { ReviewReport } from './types/report-types.js';
+import {
+  ErrorCodes,
+  ReviewError,
+  formatError,
+  logger,
+  ReportGenerator,
+} from './utils/index.js';
+
+dotenv.config();
+
+interface CliInput {
+  owner: string;
+  repo: string;
+  prNumber: number;
+}
+
+function validateArgs(argv: string[]): CliInput {
+  const [owner, repo, prStr] = argv;
+
+  if (!owner || !repo || !prStr) {
+    throw new ReviewError(
+      'Missing required arguments. Usage: npm run dev <owner> <repo> <pr-number> (e.g., npm run dev udacity cd14715-simple-todo-app 1)',
+      ErrorCodes.VALIDATION_FAILED
+    );
+  }
+
+  if (!/^[1-9]\d*$/.test(prStr.trim())) {
+    throw new ReviewError(
+      `Invalid PR number "${prStr}". Please provide a positive integer (e.g., 1, 2, 3).`,
+      ErrorCodes.VALIDATION_FAILED
+    );
+  }
+
+  return {
+    owner: owner.trim(),
+    repo: repo.trim(),
+    prNumber: Number.parseInt(prStr.trim(), 10),
+  };
+}
+
+function validateAuthAndModel(): void {
+  const anthropicApiKey = process.env.ANTHROPIC_API_KEY?.trim();
+  const awsAccessKeyId = process.env.AWS_ACCESS_KEY_ID?.trim();
+  const awsSecretAccessKey = process.env.AWS_SECRET_ACCESS_KEY?.trim();
+  const awsRegion = process.env.AWS_REGION?.trim();
+
+  if (anthropicApiKey) {
+    logger.info('🔐 Using Anthropic API authentication');
+  } else if (awsAccessKeyId && awsSecretAccessKey) {
+    if (!awsRegion) {
+      throw new ReviewError(
+        'AWS_REGION must be set when using AWS Bedrock authentication (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY).',
+        ErrorCodes.INVALID_CONFIG
+      );
+    }
+    logger.info('🔐 Using AWS Bedrock authentication');
+  } else {
+    throw new ReviewError(
+      [
+        'No authentication method configured. Set one of the following in .env:',
+        '  1) Anthropic API: ANTHROPIC_API_KEY=your_api_key',
+        '  2) AWS Bedrock: AWS_ACCESS_KEY_ID=..., AWS_SECRET_ACCESS_KEY=..., AWS_REGION=...',
+      ].join('\n'),
+      ErrorCodes.MISSING_API_KEY
+    );
+  }
+
+  const model = process.env.ANTHROPIC_MODEL?.trim();
+  if (!model) {
+    throw new ReviewError(
+      [
+        'ANTHROPIC_MODEL environment variable is required.',
+        '  - For Anthropic API: ANTHROPIC_MODEL=claude-sonnet-4-5-20250929',
+        '  - For AWS Bedrock: ANTHROPIC_MODEL=us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+      ].join('\n'),
+      ErrorCodes.INVALID_CONFIG
+    );
+  }
+}
+
+function renderReports(generator: ReportGenerator, report: ReviewReport) {
+  const gen = generator as unknown as Record<
+    string,
+    ((r: ReviewReport) => string) | undefined
+  >;
+
+  const markdown =
+    typeof gen.generateMarkdownReport === 'function'
+      ? gen.generateMarkdownReport(report)
+      : typeof gen.toMarkdown === 'function'
+        ? gen.toMarkdown(report)
+        : JSON.stringify(report, null, 2);
+
+  const html =
+    typeof gen.generateHTMLReport === 'function'
+      ? gen.generateHTMLReport(report)
+      : typeof gen.toHtml === 'function'
+        ? gen.toHtml(report)
+        : `<pre>${JSON.stringify(report, null, 2)}</pre>`;
+
+  const json =
+    typeof gen.generateJSONReport === 'function'
+      ? gen.generateJSONReport(report)
+      : typeof gen.toJson === 'function'
+        ? gen.toJson(report)
+        : JSON.stringify(report, null, 2);
+
+  return { markdown, html, json };
+}
+
+/**
+ * Main entry point for the Claude Multi-Agent Code Review System
+ * Usage: npm run dev <owner> <repo> <pr-number>
+ */
+async function main(): Promise<void> {
+  try {
+    const { owner, repo, prNumber } = validateArgs(process.argv.slice(2));
+    validateAuthAndModel();
+
+    logger.info(`Starting code review for ${owner}/${repo}#${prNumber}`);
+
+    const orchestrator = new CodeReviewOrchestrator();
+    const report = await orchestrator.reviewPullRequest(owner, repo, prNumber);
+
+    const generator = new ReportGenerator();
+    const { markdown, html, json } = renderReports(generator, report);
+
+    const reportsDir = path.resolve(process.cwd(), 'reports');
+    await fs.mkdir(reportsDir, { recursive: true });
+
+    const baseFilename = `${owner}_${repo}_${prNumber}`;
+    const mdPath = path.join(reportsDir, `${baseFilename}.md`);
+    const htmlPath = path.join(reportsDir, `${baseFilename}.html`);
+    const jsonPath = path.join(reportsDir, `${baseFilename}.json`);
+
+    await Promise.all([
+      fs.writeFile(mdPath, markdown, 'utf8'),
+      fs.writeFile(htmlPath, html, 'utf8'),
+      fs.writeFile(jsonPath, json, 'utf8'),
+    ]);
+
+    logger.info('Reports saved successfully', {
+      markdown: mdPath,
+      html: htmlPath,
+      json: jsonPath,
+    });
+  } catch (error) {
+    logger.error(`Review failed: ${formatError(error)}`);
+    process.exitCode = 1;
+  }
+}
+
+void main();
+
+
+// ============================================================================
+// FILE: tests/orchestrator.test.ts
+// ============================================================================
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { CodeReviewOrchestrator } from '../src/orchestrator.js';
 import { RateLimiter } from '../src/utils/rate-limiter.js';
@@ -225,21 +995,9 @@ describe('CodeReviewOrchestrator', () => {
 });
 
 
-
-=============
-
-
-
-
-
-
-
-
-
-
-
-
-
+// ============================================================================
+// FILE: tests/schemas.test.ts
+// ============================================================================
 import { describe, it, expect } from 'vitest';
 import { ZodError } from 'zod';
 import {
