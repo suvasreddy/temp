@@ -1,1 +1,1 @@
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash && export NVM_DIR="$HOME/.nvm" && [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh" && nvm install --lts && which npx node
+scrape these sites: {'cloudrift': '[https://www.cloudrift.ai/inference](https://www.cloudrift.ai/inference)', 'deepinfra': '[https://deepinfra.com/pricing](https://deepinfra.com/pricing)', 'fireworks': '[https://fireworks.ai/pricing#serverless-pricing](https://fireworks.ai/pricing#serverless-pricing)', 'groq': '[https://groq.com/pricing](https://groq.com/pricing)'}
