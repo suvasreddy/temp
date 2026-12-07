@@ -1,535 +1,9 @@
-// ============================================================================
-// FILE: src/utils/error-handler.ts
-// ============================================================================
-/**
- * Custom error class for review operations
- */
-export class ReviewError extends Error {
-  constructor(
-    message: string,
-    public code: string,
-    public metadata?: Record<string, unknown>
-  ) {
-    super(message);
-    this.name = 'ReviewError';
-    Error.captureStackTrace(this, ReviewError);
-  }
-}
-
-/**
- * Error codes for the review system
- */
-export const ErrorCodes = {
-  // Configuration errors
-  MISSING_API_KEY: 'MISSING_API_KEY',
-  MISSING_GITHUB_TOKEN: 'MISSING_GITHUB_TOKEN',
-  INVALID_CONFIG: 'INVALID_CONFIG',
-
-  // GitHub errors
-  PR_NOT_FOUND: 'PR_NOT_FOUND',
-  FILE_NOT_FOUND: 'FILE_NOT_FOUND',
-  GITHUB_API_ERROR: 'GITHUB_API_ERROR',
-  RATE_LIMITED: 'RATE_LIMITED',
-
-  // Agent errors
-  AGENT_TIMEOUT: 'AGENT_TIMEOUT',
-  AGENT_FAILED: 'AGENT_FAILED',
-  STRUCTURED_OUTPUT_FAILED: 'STRUCTURED_OUTPUT_FAILED',
-
-  // General errors
-  RETRY_EXHAUSTED: 'RETRY_EXHAUSTED',
-  VALIDATION_FAILED: 'VALIDATION_FAILED',
-  UNKNOWN_ERROR: 'UNKNOWN_ERROR',
-} as const;
-
-export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
- * Retry utility with exponential backoff and jitter
- */
-export async function withRetry<T>(
-  fn: () => Promise<T>,
-  maxRetries: number = 3,
-  delayMs: number = 1000
-): Promise<T> {
-  let lastError: unknown;
-
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (error) {
-      lastError = error;
-      const backoffDelay = delayMs * Math.pow(2, attempt - 1);
-      const jitter = Math.random() * 100;
-      await sleep(backoffDelay + jitter);
-    }
-  }
-
-  try {
-    return await fn();
-  } catch (error) {
-    lastError = error;
-    throw new ReviewError(
-      `Operation failed after ${maxRetries} retries`,
-      ErrorCodes.RETRY_EXHAUSTED,
-      {
-        maxRetries,
-        delayMs,
-        lastErrorMessage:
-          lastError instanceof Error ? lastError.message : String(lastError),
-      }
-    );
-  }
-}
-
-/**
- * Wrap an async function with timeout using Promise.race
- */
-export async function withTimeout<T>(
-  fn: () => Promise<T>,
-  timeoutMs: number,
-  errorMessage: string = 'Operation timed out'
-): Promise<T> {
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      reject(
-        new ReviewError(errorMessage, ErrorCodes.AGENT_TIMEOUT, { timeoutMs })
-      );
-    }, timeoutMs);
-  });
-
-  try {
-    return await Promise.race([fn(), timeoutPromise]);
-  } finally {
-    if (timeoutId !== undefined) {
-      clearTimeout(timeoutId);
-    }
-  }
-}
-
-/**
- * Check if an error is a ReviewError
- */
-export function isReviewError(error: unknown): error is ReviewError {
-  return error instanceof ReviewError;
-}
-
-/**
- * Format error for logging/display
- */
-export function formatError(error: unknown): string {
-  if (isReviewError(error)) {
-    return `[${error.code}] ${error.message}`;
-  }
-  if (error instanceof Error) {
-    return error.message;
-  }
-  return String(error);
-}
-
-
-// ============================================================================
-// FILE: src/utils/rate-limiter.ts
-// ============================================================================
-/**
- * Rate Limiter for API requests and token usage
- * Prevents exceeding Anthropic API rate limits
- *
- * Implements a token bucket / sliding window limiter over the last 60 seconds.
- */
-
-export interface RateLimiterConfig {
-  /** Maximum requests per minute */
-  maxRequestsPerMinute: number;
-  /** Maximum tokens per minute */
-  maxTokensPerMinute: number;
-  /** Maximum concurrent requests */
-  maxConcurrent: number;
-}
-
-export const DEFAULT_RATE_LIMITS: RateLimiterConfig = {
-  maxRequestsPerMinute: 50,
-  maxTokensPerMinute: 100000,
-  maxConcurrent: 5,
-};
-
-interface RequestRecord {
-  timestamp: number;
-  tokens: number;
-}
-
-const WINDOW_MS = 60_000;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
- * Token bucket rate limiter with sliding window
- */
-export class RateLimiter {
-  private config: RateLimiterConfig;
-  private requestHistory: RequestRecord[] = [];
-  private activeRequests: number = 0;
-  private waitQueue: Array<() => void> = [];
-
-  constructor(config: Partial<RateLimiterConfig> = {}) {
-    this.config = { ...DEFAULT_RATE_LIMITS, ...config };
-  }
-
-  /**
-   * Wait until a request can be made within rate limits
-   */
-  async acquire(estimatedTokens: number = 1000): Promise<void> {
-    await this.waitForSlot();
-    await this.waitForRateLimit(estimatedTokens);
-
-    this.activeRequests += 1;
-    this.requestHistory.push({
-      timestamp: Date.now(),
-      tokens: Math.max(0, estimatedTokens),
-    });
-  }
-
-  /**
-   * Release a request slot after completion
-   * @param actualTokens - Actual tokens used (updates estimate)
-   */
-  release(actualTokens?: number): void {
-    this.activeRequests = Math.max(0, this.activeRequests - 1);
-
-    if (actualTokens !== undefined && this.requestHistory.length > 0) {
-      const lastRequest = this.requestHistory[this.requestHistory.length - 1];
-      lastRequest.tokens = actualTokens;
-    }
-
-    const next = this.waitQueue.shift();
-    if (next) next();
-  }
-
-  /**
-   * Get current rate limit status
-   */
-  getStatus(): {
-    activeRequests: number;
-    requestsInWindow: number;
-    tokensInWindow: number;
-    availableRequests: number;
-    availableTokens: number;
-  } {
-    this.pruneOldRecords();
-
-    const requestsInWindow = this.requestHistory.length;
-    const tokensInWindow = this.requestHistory.reduce(
-      (sum, r) => sum + r.tokens,
-      0
-    );
-
-    return {
-      activeRequests: this.activeRequests,
-      requestsInWindow,
-      tokensInWindow,
-      availableRequests: Math.max(
-        0,
-        this.config.maxRequestsPerMinute - requestsInWindow
-      ),
-      availableTokens: Math.max(
-        0,
-        this.config.maxTokensPerMinute - tokensInWindow
-      ),
-    };
-  }
-
-  /**
-   * Check if request can proceed immediately
-   */
-  canProceed(estimatedTokens: number = 1000): boolean {
-    this.pruneOldRecords();
-
-    const requestsInWindow = this.requestHistory.length;
-    const tokensInWindow = this.requestHistory.reduce(
-      (sum, r) => sum + r.tokens,
-      0
-    );
-
-    return (
-      this.activeRequests < this.config.maxConcurrent &&
-      requestsInWindow < this.config.maxRequestsPerMinute &&
-      tokensInWindow + estimatedTokens <= this.config.maxTokensPerMinute
-    );
-  }
-
-  /**
-   * Wait for a concurrent request slot to become available
-   */
-  private async waitForSlot(): Promise<void> {
-    if (this.activeRequests < this.config.maxConcurrent) {
-      return;
-    }
-
-    await new Promise<void>((resolve) => {
-      this.waitQueue.push(resolve);
-    });
-  }
-
-  /**
-   * Wait until rate limits allow the request to proceed
-   */
-  private async waitForRateLimit(estimatedTokens: number): Promise<void> {
-    while (!this.canProceed(estimatedTokens)) {
-      this.pruneOldRecords();
-
-      if (this.requestHistory.length === 0) {
-        break;
-      }
-
-      const now = Date.now();
-      const oldestTimestamp = this.requestHistory[0].timestamp;
-      const expirationTime = oldestTimestamp + WINDOW_MS;
-      const rawWait = expirationTime - now + 100;
-      const waitTime = Math.min(Math.max(100, rawWait), 5000);
-
-      await sleep(waitTime);
-    }
-  }
-
-  /**
-   * Remove request records older than 60 seconds (sliding window)
-   */
-  private pruneOldRecords(): void {
-    const cutoff = Date.now() - WINDOW_MS;
-    this.requestHistory = this.requestHistory.filter(
-      (record) => record.timestamp > cutoff
-    );
-  }
-}
-
-/**
- * Wrap an async function with rate limiting
- */
-export function withRateLimit<T>(
-  rateLimiter: RateLimiter,
-  fn: () => Promise<T>,
-  estimatedTokens: number = 1000
-): Promise<T> {
-  return new Promise(async (resolve, reject) => {
-    try {
-      await rateLimiter.acquire(estimatedTokens);
-      const result = await fn();
-      rateLimiter.release();
-      resolve(result);
-    } catch (error) {
-      rateLimiter.release();
-      reject(error);
-    }
-  });
-}
-
-// Global rate limiter instance
-export const globalRateLimiter = new RateLimiter();
-
-
-// ============================================================================
-// FILE: src/utils/index.ts
-// ============================================================================
-/**
- * Utility exports
- */
-
-export { logger } from './logger.js';
-export { ReportGenerator } from './report-generator.js';
-export {
-  RateLimiter,
-  globalRateLimiter,
-  withRateLimit,
-  type RateLimiterConfig,
-} from './rate-limiter.js';
-export {
-  ReviewError,
-  ErrorCodes,
-  withRetry,
-  withTimeout,
-  isReviewError,
-  formatError,
-  type ErrorCode,
-} from './error-handler.js';
-
-
-// ============================================================================
-// FILE: src/main.ts
-// ============================================================================
-import * as dotenv from 'dotenv';
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import { CodeReviewOrchestrator } from './orchestrator.js';
-import type { ReviewReport } from './types/report-types.js';
-import {
-  ErrorCodes,
-  ReviewError,
-  formatError,
-  logger,
-  ReportGenerator,
-} from './utils/index.js';
-
-dotenv.config();
-
-interface CliInput {
-  owner: string;
-  repo: string;
-  prNumber: number;
-}
-
-function validateArgs(argv: string[]): CliInput {
-  const [owner, repo, prStr] = argv;
-
-  if (!owner || !repo || !prStr) {
-    throw new ReviewError(
-      'Missing required arguments. Usage: npm run dev <owner> <repo> <pr-number> (e.g., npm run dev udacity cd14715-simple-todo-app 1)',
-      ErrorCodes.VALIDATION_FAILED
-    );
-  }
-
-  if (!/^[1-9]\d*$/.test(prStr.trim())) {
-    throw new ReviewError(
-      `Invalid PR number "${prStr}". Please provide a positive integer (e.g., 1, 2, 3).`,
-      ErrorCodes.VALIDATION_FAILED
-    );
-  }
-
-  return {
-    owner: owner.trim(),
-    repo: repo.trim(),
-    prNumber: Number.parseInt(prStr.trim(), 10),
-  };
-}
-
-function validateAuthAndModel(): void {
-  const anthropicApiKey = process.env.ANTHROPIC_API_KEY?.trim();
-  const awsAccessKeyId = process.env.AWS_ACCESS_KEY_ID?.trim();
-  const awsSecretAccessKey = process.env.AWS_SECRET_ACCESS_KEY?.trim();
-  const awsRegion = process.env.AWS_REGION?.trim();
-
-  if (anthropicApiKey) {
-    logger.info('🔐 Using Anthropic API authentication');
-  } else if (awsAccessKeyId && awsSecretAccessKey) {
-    if (!awsRegion) {
-      throw new ReviewError(
-        'AWS_REGION must be set when using AWS Bedrock authentication (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY).',
-        ErrorCodes.INVALID_CONFIG
-      );
-    }
-    logger.info('🔐 Using AWS Bedrock authentication');
-  } else {
-    throw new ReviewError(
-      [
-        'No authentication method configured. Set one of the following in .env:',
-        '  1) Anthropic API: ANTHROPIC_API_KEY=your_api_key',
-        '  2) AWS Bedrock: AWS_ACCESS_KEY_ID=..., AWS_SECRET_ACCESS_KEY=..., AWS_REGION=...',
-      ].join('\n'),
-      ErrorCodes.MISSING_API_KEY
-    );
-  }
-
-  const model = process.env.ANTHROPIC_MODEL?.trim();
-  if (!model) {
-    throw new ReviewError(
-      [
-        'ANTHROPIC_MODEL environment variable is required.',
-        '  - For Anthropic API: ANTHROPIC_MODEL=claude-sonnet-4-5-20250929',
-        '  - For AWS Bedrock: ANTHROPIC_MODEL=us.anthropic.claude-sonnet-4-5-20250929-v1:0',
-      ].join('\n'),
-      ErrorCodes.INVALID_CONFIG
-    );
-  }
-}
-
-function renderReports(generator: ReportGenerator, report: ReviewReport) {
-  const gen = generator as unknown as Record<
-    string,
-    ((r: ReviewReport) => string) | undefined
-  >;
-
-  const markdown =
-    typeof gen.generateMarkdownReport === 'function'
-      ? gen.generateMarkdownReport(report)
-      : typeof gen.toMarkdown === 'function'
-        ? gen.toMarkdown(report)
-        : JSON.stringify(report, null, 2);
-
-  const html =
-    typeof gen.generateHTMLReport === 'function'
-      ? gen.generateHTMLReport(report)
-      : typeof gen.toHtml === 'function'
-        ? gen.toHtml(report)
-        : `<pre>${JSON.stringify(report, null, 2)}</pre>`;
-
-  const json =
-    typeof gen.generateJSONReport === 'function'
-      ? gen.generateJSONReport(report)
-      : typeof gen.toJson === 'function'
-        ? gen.toJson(report)
-        : JSON.stringify(report, null, 2);
-
-  return { markdown, html, json };
-}
-
-/**
- * Main entry point for the Claude Multi-Agent Code Review System
- * Usage: npm run dev <owner> <repo> <pr-number>
- */
-async function main(): Promise<void> {
-  try {
-    const { owner, repo, prNumber } = validateArgs(process.argv.slice(2));
-    validateAuthAndModel();
-
-    logger.info(`Starting code review for ${owner}/${repo}#${prNumber}`);
-
-    const orchestrator = new CodeReviewOrchestrator();
-    const report = await orchestrator.reviewPullRequest(owner, repo, prNumber);
-
-    const generator = new ReportGenerator();
-    const { markdown, html, json } = renderReports(generator, report);
-
-    const reportsDir = path.resolve(process.cwd(), 'reports');
-    await fs.mkdir(reportsDir, { recursive: true });
-
-    const baseFilename = `${owner}_${repo}_${prNumber}`;
-    const mdPath = path.join(reportsDir, `${baseFilename}.md`);
-    const htmlPath = path.join(reportsDir, `${baseFilename}.html`);
-    const jsonPath = path.join(reportsDir, `${baseFilename}.json`);
-
-    await Promise.all([
-      fs.writeFile(mdPath, markdown, 'utf8'),
-      fs.writeFile(htmlPath, html, 'utf8'),
-      fs.writeFile(jsonPath, json, 'utf8'),
-    ]);
-
-    logger.info('Reports saved successfully', {
-      markdown: mdPath,
-      html: htmlPath,
-      json: jsonPath,
-    });
-  } catch (error) {
-    logger.error(`Review failed: ${formatError(error)}`);
-    process.exitCode = 1;
-  }
-}
-
-void main();
-
-
-// ============================================================================
-// FILE: tests/orchestrator.test.ts
-// ============================================================================
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { CodeReviewOrchestrator } from '../src/orchestrator.js';
 import { RateLimiter } from '../src/utils/rate-limiter.js';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type QueryMockFn = ReturnType<typeof vi.fn<(...args: any[]) => AsyncGenerator<any, void, unknown>>>;
 
 const { queryMock, validReport } = vi.hoisted(() => {
   const report = {
@@ -557,7 +31,8 @@ const { queryMock, validReport } = vi.hoisted(() => {
     },
   };
 
-  const fn = vi.fn(async function* () {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const fn: QueryMockFn = vi.fn(async function* () {
     yield {
       type: 'result',
       structured_output: report,
@@ -610,7 +85,7 @@ describe('CodeReviewOrchestrator', () => {
   });
 
   describe('reviewPullRequest', () => {
-    it('should configure GitHub and ESLint MCP servers and PR prompt', async () => {
+    it('should fetch PR files from GitHub MCP', async () => {
       const orchestrator = new CodeReviewOrchestrator();
       await orchestrator.reviewPullRequest(
         'udacity',
@@ -619,14 +94,9 @@ describe('CodeReviewOrchestrator', () => {
       );
 
       expect(queryMock).toHaveBeenCalledTimes(1);
-      const callArgs = queryMock.mock.calls[0][0] as {
-        prompt: string;
-        options: {
-          mcpServers: Record<string, unknown>;
-          allowedTools: string[];
-          agents: Record<string, unknown>;
-        };
-      };
+      const callArgs = queryMock.mock.calls[0]?.[0];
+      expect(callArgs).toBeDefined();
+      if (!callArgs) return;
 
       expect(callArgs.prompt).toContain('udacity/cd14715-simple-todo-app#1');
       expect(callArgs.options.mcpServers).toHaveProperty('github');
@@ -634,7 +104,7 @@ describe('CodeReviewOrchestrator', () => {
       expect(callArgs.options.allowedTools).toContain('Task');
     });
 
-    it('should register all 3 subagents and instruct parallel/full invocation', async () => {
+    it('should spawn all 3 subagents in parallel', async () => {
       const orchestrator = new CodeReviewOrchestrator();
       await orchestrator.reviewPullRequest(
         'udacity',
@@ -642,12 +112,9 @@ describe('CodeReviewOrchestrator', () => {
         2
       );
 
-      const callArgs = queryMock.mock.calls[0][0] as {
-        prompt: string;
-        options: {
-          agents: Record<string, unknown>;
-        };
-      };
+      const callArgs = queryMock.mock.calls[0]?.[0];
+      expect(callArgs).toBeDefined();
+      if (!callArgs) return;
 
       expect(Object.keys(callArgs.options.agents)).toEqual(
         expect.arrayContaining([
@@ -661,7 +128,7 @@ describe('CodeReviewOrchestrator', () => {
       expect(callArgs.prompt).toContain('refactoring-suggester');
     });
 
-    it('should aggregate and return validated ReviewReport', async () => {
+    it('should aggregate results into ReviewReport', async () => {
       const orchestrator = new CodeReviewOrchestrator();
       const result = await orchestrator.reviewPullRequest(
         'udacity',
@@ -672,7 +139,7 @@ describe('CodeReviewOrchestrator', () => {
       expect(result).toEqual(validReport);
     });
 
-    it('should reject invalid output that fails Zod schema validation', async () => {
+    it('should validate output with Zod schema', async () => {
       queryMock.mockImplementationOnce(async function* () {
         yield {
           type: 'result',
