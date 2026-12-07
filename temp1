@@ -1,8 +1,21 @@
-scrape these sites: {'cloudrift': '[https://www.cloudrift.ai/inference](https://www.cloudrift.ai/inference)', 'deepinfra': '[https://deepinfra.com/pricing](https://deepinfra.com/pricing)', 'fireworks': '[https://fireworks.ai/pricing#serverless-pricing](https://fireworks.ai/pricing#serverless-pricing)', 'groq': '[https://groq.com/pricing](https://groq.com/pricing)'}
+cd /workspace && rm -rf test.db scraped_content __pycache__ */__pycache__ .pytest_cache
 
 
-export NVM_DIR="$HOME/.nvm" && [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh" && nvm use 22 && which npx
+export NVM_DIR="$HOME/.nvm" && [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh" && nvm use 22
+uv run python starter_client.py
 
 
 
-printf '\nexport NVM_DIR="$HOME/.nvm"\n[ -s "$NVM_DIR/nvm.sh" ] && \\. "$NVM_DIR/nvm.sh"\n' >> ~/.bashrc
+scrape these sites: {'cloudrift': 'https://www.cloudrift.ai/inference', 'deepinfra': 'https://deepinfra.com/pricing', 'fireworks': 'https://fireworks.ai/pricing#serverless-pricing', 'groq': 'https://groq.com/pricing'}
+
+
+Compare cloudrift ai and deepinfra's costs for deepseek v3
+
+
+
+show data
+
+
+cd /workspace && rm -rf .env test.db scraped_content .venv __pycache__ */__pycache__
+
+
