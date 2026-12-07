@@ -1,8 +1,30 @@
-# 1. Create submission folder structure and environment.txt
-SUBMISSION_ROOT="$(pwd)/capstone-submission"
+# Make sure you are at the workspace root first
+pwd
+
+# Remove capstone-submission in current directory (and check for any accidental nested ones)
+rm -rf capstone-submission
+
+# Remove virtual environments created inside the solution folders
+rm -rf "Build a Validated, Routed Insurance Policy Extraction Pipeline/04-hitl-routing/solution/.venv"
+rm -rf "Build a Resilient Mortgage Document Extraction System/04-validate-mathematical-consistency/solution/.venv"
+rm -rf "Investigate Supply Chain Risk with Multi-Source Synthesis/03-resilient-coordinator/solution/.venv"
+
+# Verify workspace status (none of the course files are modified)
+git status
+
+
+
+
+====
+
+
+
+BASE_DIR="$(pwd)"
+SUBMISSION_ROOT="$BASE_DIR/capstone-submission"
 SYS1_DIR="$SUBMISSION_ROOT/01-policy-pipeline"
 mkdir -p "$SYS1_DIR/screenshots"
 
+# 1. environment.txt
 {
   echo "=== OS & Python ==="
   uname -a
@@ -13,7 +35,7 @@ mkdir -p "$SYS1_DIR/screenshots"
 } | tee "$SUBMISSION_ROOT/environment.txt"
 
 # 2. Enter System 1 solution folder, create .venv, and install editable dev dependencies
-cd "Build a Validated, Routed Insurance Policy Extraction Pipeline/04-hitl-routing/solution"
+cd "$BASE_DIR/Build a Validated, Routed Insurance Policy Extraction Pipeline/04-hitl-routing/solution"
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 
@@ -51,26 +73,103 @@ for (ptype, fname), cell in sorted(report.cells.items()):
 print(f"OVERALL brier={report.overall_brier:.3f}")
 PY
 
-# 6. End-to-end pipeline run -> pipeline-run.txt + routing_decisions.json
-.venv/bin/policy-extractor pipeline data/policies/ \
-  --routing-out "$SYS1_DIR/routing_decisions.json" \
-  | tee "$SYS1_DIR/pipeline-run.txt"
+# 6. Offline routing run (fallback for live pipeline) -> 01-policy-pipeline/pipeline-run.txt
+.venv/bin/pytest tests/test_us04_routing.py -v | tee "$SYS1_DIR/pipeline-run.txt"
 
-# 7. Inspect bundled policy files so you can pick one for live document perturbation
-ls -la data/policies/
+# 7. Perturbation test (retry / single-call escalation on null required field) -> 01-policy-pipeline/perturb-retry.txt
+.venv/bin/pytest tests/test_us01_retry.py -v | tee "$SYS1_DIR/perturb-retry.txt"
 
-
-=====
-
-
-cp "data/policies/<sample_file>" /tmp/perturbed_policy.<ext>
+cd "$BASE_DIR"
 
 
 
 =====
 
-.venv/bin/policy-extractor extract /tmp/perturbed_policy.<ext> \
-  | tee "$SYS1_DIR/perturb-live.txt"
-cd - > /dev/null
 
-cp "data/policies/<sample_file>" /tmp/perturbed_policy.<ext>
+BASE_DIR="$(pwd)"
+SYS2_DIR="$BASE_DIR/capstone-submission/02-mortgage-extraction"
+mkdir -p "$SYS2_DIR/screenshots"
+
+cd "$BASE_DIR/Build a Resilient Mortgage Document Extraction System/04-validate-mathematical-consistency/solution"
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+
+# 1. Full test suite -> 02-mortgage-extraction/tests.txt
+.venv/bin/pytest tests/ -v | tee "$SYS2_DIR/tests.txt"
+
+# 2. Static checks (mypy + ruff) -> 02-mortgage-extraction/static-checks.txt
+{
+  echo "=== mypy ==="
+  .venv/bin/mypy mortgage_extractor/
+  echo "=== ruff ==="
+  .venv/bin/ruff check mortgage_extractor/ tests/
+} | tee "$SYS2_DIR/static-checks.txt"
+
+# 3. End-to-end extraction runs (unit normalization & missing field -> null) -> 02-mortgage-extraction/extract-run.txt
+{
+  echo "=== appraisal_informal_sqft.txt ==="
+  .venv/bin/mortgage-extract fixtures/documents/appraisal_informal_sqft.txt --mode replay
+  echo ""
+  echo "=== income_missing_bonus.txt ==="
+  .venv/bin/mortgage-extract fixtures/documents/income_missing_bonus.txt --mode replay
+} | tee "$SYS2_DIR/extract-run.txt"
+
+# 4. Consistency discrepancy run -> 02-mortgage-extraction/discrepancy-run.txt
+.venv/bin/mortgage-extract fixtures/documents/income_sum_mismatch.txt --mode replay \
+  | tee "$SYS2_DIR/discrepancy-run.txt"
+
+# 5. Perturbation check (contrasting income_sum_mismatch.txt vs appraisal_informal_sqft.txt) -> 02-mortgage-extraction/perturb-check.txt
+{
+  echo "=== Perturbed / Mismatch Case: income_sum_mismatch.txt ==="
+  .venv/bin/mortgage-extract fixtures/documents/income_sum_mismatch.txt --mode replay
+  echo ""
+  echo "=== Unperturbed Baseline Case: appraisal_informal_sqft.txt ==="
+  .venv/bin/mortgage-extract fixtures/documents/appraisal_informal_sqft.txt --mode replay
+} | tee "$SYS2_DIR/perturb-check.txt"
+
+cd "$BASE_DIR"
+
+
+=======
+
+
+BASE_DIR="$(pwd)"
+SYS3_DIR="$BASE_DIR/capstone-submission/03-supply-chain"
+mkdir -p "$SYS3_DIR/screenshots"
+
+cd "$BASE_DIR/Investigate Supply Chain Risk with Multi-Source Synthesis/03-resilient-coordinator/solution"
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+
+# 1. Full test suite -> 03-supply-chain/tests.txt
+.venv/bin/pytest tests/ -q | tee "$SYS3_DIR/tests.txt"
+
+# 2. Static checks (mypy + ruff) -> 03-supply-chain/static-checks.txt
+{
+  echo "=== mypy ==="
+  .venv/bin/mypy supply_chain_risk/
+  echo "=== ruff ==="
+  .venv/bin/ruff check supply_chain_risk/ tests/
+} | tee "$SYS3_DIR/static-checks.txt"
+
+# 3. Offline investigation run -> 03-supply-chain/investigation-run.txt
+.venv/bin/supply-chain-investigate meridian --offline \
+  | tee "$SYS3_DIR/investigation-run.txt"
+
+# Copy any generated briefing file(s) into 03-supply-chain/ if written to disk
+find . -maxdepth 3 -iname "*briefing*" ! -path "./.venv*" -exec cp -v {} "$SYS3_DIR/" \;
+
+# 4. Perturbation / timeout run -> 03-supply-chain/timeout-run.txt
+.venv/bin/supply-chain-investigate meridian --offline --simulate-timeout \
+  | tee "$SYS3_DIR/timeout-run.txt"
+
+# 5. Side-by-side comparison of --offline vs --offline --simulate-timeout -> 03-supply-chain/perturb-timeout.txt
+{
+  echo "=== Baseline (--offline) ==="
+  .venv/bin/supply-chain-investigate meridian --offline
+  echo ""
+  echo "=== Perturbed (--offline --simulate-timeout) ==="
+  .venv/bin/supply-chain-investigate meridian --offline --simulate-timeout
+} | tee "$SYS3_DIR/perturb-timeout.txt"
+
+cd "$BASE_DIR"
