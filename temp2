@@ -11,23 +11,80 @@ const { queryMock, validReport } = vi.hoisted(() => {
       owner: 'udacity',
       repo: 'cd14715-simple-todo-app',
       number: 1,
-      title: 'Add clean code fixture',
-      url: 'https://github.com/udacity/cd14715-simple-todo-app/pull/1',
     },
+    fileReviews: [
+      {
+        file: 'src/index.ts',
+        codeQuality: {
+          file: 'src/index.ts',
+          issues: [
+            {
+              line: 12,
+              severity: 'low',
+              category: 'maintainability',
+              description: 'Consider extracting repeated validation logic.',
+              suggestion: 'Move validation into a helper function.',
+            },
+          ],
+          overallScore: 90,
+          summary: 'Clean file with minor maintainability suggestion.',
+        },
+        testCoverage: {
+          file: 'src/index.ts',
+          hasTests: true,
+          testFiles: ['tests/index.test.ts'],
+          untestedPaths: [
+            {
+              type: 'edge-case',
+              location: 'src/index.ts:20',
+              priority: 'medium',
+              reasoning: 'Empty string input branch is not yet covered.',
+              suggestedTest: 'expect(() => createTodo("")).toThrow()',
+            },
+          ],
+          coverageEstimate: 85,
+          summary: 'Good baseline coverage with one edge case to add.',
+        },
+        refactorings: {
+          file: 'src/index.ts',
+          suggestions: [
+            {
+              type: 'modernize',
+              location: 'src/index.ts:8',
+              impact: 'low',
+              description: 'Use object destructuring for todo fields.',
+              before: 'const title = todo.title; const completed = todo.completed;',
+              after: 'const { title, completed } = todo;',
+              benefits: 'Improves readability and conciseness.',
+            },
+          ],
+          summary: 'Minor modernization opportunity.',
+        },
+      },
+    ],
     summary: {
-      overallScore: 90,
       totalFiles: 1,
+      overallScore: 88,
       criticalIssues: 0,
-      highPriorityTests: 1,
+      highPriorityTests: 0,
       refactoringOpportunities: 1,
-      executiveSummary: 'Clean PR with minor test and refactoring improvements.',
     },
-    fileReviews: [],
-    recommendations: [],
+    recommendations: [
+      {
+        priority: 'medium',
+        category: 'testing',
+        description: 'Add edge-case unit test for empty input.',
+        files: ['src/index.ts'],
+      },
+    ],
     metadata: {
       analyzedAt: '2026-12-07T00:00:00.000Z',
       duration: 1200,
-      model: 'claude-sonnet-4-5-20250929',
+      agentVersions: {
+        'code-quality-analyzer': '1.0.0',
+        'test-coverage-analyzer': '1.0.0',
+        'refactoring-suggester': '1.0.0',
+      },
     },
   };
 
@@ -163,6 +220,215 @@ describe('CodeReviewOrchestrator', () => {
         1
       );
       expect(report).toBeDefined();
+    });
+  });
+});
+
+
+
+=============
+
+
+
+
+
+
+
+
+
+
+
+
+
+import { describe, it, expect } from 'vitest';
+import { ZodError } from 'zod';
+import {
+  CodeQualityResultSchema,
+  TestCoverageResultSchema,
+  RefactoringSuggestionSchema,
+  ReviewReportSchema,
+  ReviewReportJSONSchema,
+} from '../src/types/index.js';
+
+function createValidCodeQuality() {
+  return {
+    file: 'src/index.ts',
+    issues: [
+      {
+        line: 10,
+        severity: 'high' as const,
+        category: 'security' as const,
+        description: 'Unsanitized user input passed to sink.',
+        suggestion: 'Validate and sanitize input before use.',
+      },
+    ],
+    overallScore: 75,
+    summary: 'One high-severity security issue found.',
+  };
+}
+
+function createValidTestCoverage() {
+  return {
+    file: 'src/index.ts',
+    hasTests: true,
+    testFiles: ['tests/index.test.ts'],
+    untestedPaths: [
+      {
+        type: 'branch' as const,
+        location: 'src/index.ts:24',
+        priority: 'high' as const,
+        reasoning: 'Error branch not tested.',
+        suggestedTest: 'Test error handling when input is null.',
+      },
+    ],
+    coverageEstimate: 80,
+    summary: 'Coverage is decent with one high-priority branch gap.',
+  };
+}
+
+function createValidRefactoring() {
+  return {
+    file: 'src/index.ts',
+    suggestions: [
+      {
+        type: 'extract-function' as const,
+        location: 'src/index.ts:1-30',
+        impact: 'medium' as const,
+        description: 'Extract parsing logic into a dedicated helper.',
+        before: 'const raw = input.trim(); const parts = raw.split(",");',
+        after: 'const parts = parseInput(input);',
+        benefits: 'Improves modularity and testability.',
+      },
+    ],
+    summary: 'One medium-impact refactoring suggestion.',
+  };
+}
+
+function createValidReport(overrides: Record<string, unknown> = {}) {
+  return {
+    pullRequest: {
+      owner: 'udacity',
+      repo: 'cd14715-simple-todo-app',
+      number: 1,
+    },
+    fileReviews: [
+      {
+        file: 'src/index.ts',
+        codeQuality: createValidCodeQuality(),
+        testCoverage: createValidTestCoverage(),
+        refactorings: createValidRefactoring(),
+      },
+    ],
+    summary: {
+      totalFiles: 1,
+      overallScore: 82,
+      criticalIssues: 0,
+      highPriorityTests: 1,
+      refactoringOpportunities: 1,
+    },
+    recommendations: [
+      {
+        priority: 'high' as const,
+        category: 'security',
+        description: 'Fix input sanitization in src/index.ts.',
+        files: ['src/index.ts'],
+      },
+    ],
+    metadata: {
+      analyzedAt: '2026-12-07T00:00:00.000Z',
+      duration: 950,
+      agentVersions: {
+        'code-quality-analyzer': '1.0.0',
+        'test-coverage-analyzer': '1.0.0',
+        'refactoring-suggester': '1.0.0',
+      },
+    },
+    ...overrides,
+  };
+}
+
+describe('Zod Schemas', () => {
+  describe('Subagent result schemas', () => {
+    it('validates CodeQualityResultSchema with valid data', () => {
+      expect(() =>
+        CodeQualityResultSchema.parse(createValidCodeQuality())
+      ).not.toThrow();
+    });
+
+    it('validates TestCoverageResultSchema with valid data', () => {
+      expect(() =>
+        TestCoverageResultSchema.parse(createValidTestCoverage())
+      ).not.toThrow();
+    });
+
+    it('validates RefactoringSuggestionSchema with valid data', () => {
+      expect(() =>
+        RefactoringSuggestionSchema.parse(createValidRefactoring())
+      ).not.toThrow();
+    });
+  });
+
+  describe('ReviewReportSchema', () => {
+    it('accepts valid report data', () => {
+      const parsed = ReviewReportSchema.parse(createValidReport());
+      expect(parsed.pullRequest.number).toBe(1);
+      expect(parsed.summary.overallScore).toBe(82);
+    });
+
+    it('rejects invalid data and missing required fields with ZodError', () => {
+      expect(() =>
+        ReviewReportSchema.parse({
+          pullRequest: {
+            owner: 'udacity',
+            repo: 'cd14715-simple-todo-app',
+            number: 'not-a-number',
+          },
+        })
+      ).toThrow(ZodError);
+    });
+
+    it('handles empty arrays and boundary scores (0 and 100)', () => {
+      const minReport = createValidReport({
+        fileReviews: [],
+        recommendations: [],
+        summary: {
+          totalFiles: 0,
+          overallScore: 0,
+          criticalIssues: 0,
+          highPriorityTests: 0,
+          refactoringOpportunities: 0,
+        },
+      });
+      expect(ReviewReportSchema.parse(minReport).summary.overallScore).toBe(0);
+
+      const maxReport = createValidReport({
+        fileReviews: [],
+        recommendations: [],
+        summary: {
+          totalFiles: 0,
+          overallScore: 100,
+          criticalIssues: 0,
+          highPriorityTests: 0,
+          refactoringOpportunities: 0,
+        },
+      });
+      expect(ReviewReportSchema.parse(maxReport).summary.overallScore).toBe(100);
+    });
+  });
+
+  describe('ReviewReportJSONSchema', () => {
+    it('exports a JSON schema object with required properties', () => {
+      const schema = ReviewReportJSONSchema as {
+        type?: string;
+        required?: string[];
+        properties?: Record<string, unknown>;
+      };
+
+      expect(schema.type).toBe('object');
+      expect(Array.isArray(schema.required)).toBe(true);
+      expect(schema.required).toContain('pullRequest');
+      expect(schema.required).toContain('summary');
+      expect(schema.required).toContain('metadata');
     });
   });
 });
