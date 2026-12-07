@@ -1,1 +1,8 @@
 scrape these sites: {'cloudrift': '[https://www.cloudrift.ai/inference](https://www.cloudrift.ai/inference)', 'deepinfra': '[https://deepinfra.com/pricing](https://deepinfra.com/pricing)', 'fireworks': '[https://fireworks.ai/pricing#serverless-pricing](https://fireworks.ai/pricing#serverless-pricing)', 'groq': '[https://groq.com/pricing](https://groq.com/pricing)'}
+
+
+export NVM_DIR="$HOME/.nvm" && [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh" && nvm use 22 && which npx
+
+
+
+printf '\nexport NVM_DIR="$HOME/.nvm"\n[ -s "$NVM_DIR/nvm.sh" ] && \\. "$NVM_DIR/nvm.sh"\n' >> ~/.bashrc
