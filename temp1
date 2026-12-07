@@ -1,2 +1,5 @@
-cd /workspace && zip -r mcp_project_submission.zip . \
-  -x ".env" ".env.*" "test.db*" "scraped_content/*" ".venv/*" "venv/*" "__pycache__/*" "*/__pycache__/*" "*.pyc" ".pytest_cache/*" "mcp_project_submission.zip"
+# Make sure you are at the workspace root containing capstone-submission
+pwd
+
+# Create the zip archive from the submission folder
+zip -r capstone-submission.zip capstone-submission/
